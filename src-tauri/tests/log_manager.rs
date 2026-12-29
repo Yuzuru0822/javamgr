@@ -551,3 +551,84 @@ fn switch_file_to_stdout_preserves_gbk_override_when_resetting_feeder() {
     manager.shutdown().unwrap();
     assert_eq!(history(&manager, "p1", LogSourceChoice::Stdout), ["鲁"]);
 }
+
+#[test]
+fn finish_run_flushes_and_closes_stdout_then_allows_project_restart() {
+    let temp = TempDir::new("finish-stdout-restart");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config, chunks));
+    manager.start_run("p1", "run-old").unwrap();
+    manager
+        .ingest_stdout("p1", b"complete-before-finish\npartial-before-finish")
+        .unwrap();
+
+    manager.finish_run("p1").unwrap();
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["complete-before-finish", "partial-before-finish"]
+    );
+
+    manager.start_run("p1", "run-new").unwrap();
+    manager.ingest_stdout("p1", b"new-run-line\n").unwrap();
+    manager.finish_run("p1").unwrap();
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["new-run-line"]
+    );
+}
+
+#[test]
+fn finish_run_stops_file_tailer_delivers_final_increment_and_old_run_does_not_leak() {
+    let temp = TempDir::new("finish-file-restart");
+    let file = temp.join("app.log");
+    fs::write(&file, "seed\n").unwrap();
+    let config = Arc::new(TestConfig::with_project("p1", Some(file.clone())));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let mut options = options(temp.path(), config.clone(), Arc::clone(&chunks));
+    options.tail_poll_interval = Duration::from_secs(60);
+    let manager = LogManager::with_options(options);
+    manager.start_run("p1", "run-old-file").unwrap();
+    fs::write(&file, "seed\nfinal-old-file\n").unwrap();
+    manager.finish_run("p1").unwrap();
+    assert!(chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|chunk| chunk.lines.contains(&"final-old-file".into())));
+
+    fs::write(&file, "seed\nfinal-old-file\nlate-old-file\n").unwrap();
+    thread::sleep(Duration::from_millis(100));
+    config.set_project("p1", None);
+    manager.start_run("p1", "run-new-stdout").unwrap();
+    manager.ingest_stdout("p1", b"new-stdout-line\n").unwrap();
+    manager.finish_run("p1").unwrap();
+    assert!(!chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|chunk| chunk.lines.contains(&"late-old-file".into())));
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["new-stdout-line"]
+    );
+}
+
+#[test]
+fn finish_run_only_tears_down_the_target_project() {
+    let temp = TempDir::new("finish-target-only");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    config.set_project("p2", None);
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config, chunks));
+    manager.start_run("p1", "run-p1").unwrap();
+    manager.start_run("p2", "run-p2").unwrap();
+    manager.finish_run("p1").unwrap();
+
+    manager.ingest_stdout("p2", b"p2-still-running\n").unwrap();
+    manager.finish_run("p2").unwrap();
+    assert_eq!(
+        history(&manager, "p2", LogSourceChoice::Stdout),
+        ["p2-still-running"]
+    );
+}
