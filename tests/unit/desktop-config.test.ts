@@ -59,4 +59,8 @@ describe('Task 8 桌面构建配置审查回归', () => {
     expect(source).toContain('.resource_dir()')
     expect(source).toContain('.with_root(')
   })
+
+  it('debug 启动前构建 WebHost 所需的 out/renderer', () => {
+    expect(tauriConfig.build.beforeDevCommand).toBe('npm run build && npm run dev')
+  })
 })

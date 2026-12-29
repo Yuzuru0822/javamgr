@@ -810,7 +810,12 @@ pub async fn dispatch(state: &AppState, channel: &str, payload: Value) -> AppRes
             let updater = state
                 .updater()
                 .ok_or_else(|| not_implemented("更新模块未注册"))?;
-            updater.install().await?;
+            // Web stop 会等待当前请求结束；安装触发的 shutdown 不能反向等待本 dispatch。
+            tokio::spawn(async move {
+                if let Err(error) = updater.install().await {
+                    eprintln!("更新安装失败：{error}");
+                }
+            });
             Ok(Value::Null)
         }
         "updater:getState" => {
@@ -960,9 +965,13 @@ async fn set_settings(state: &AppState, payload: Value) -> AppResult<Value> {
         || previous.web_port != saved.web_port;
     if reload {
         if let Some(reloader) = state.host_reloader() {
-            if let Err(error) = reloader.reload(previous, saved.clone()).await {
-                eprintln!("设置已保存，但 MCP/Web 重载失败：{error}");
-            }
+            let current = saved.clone();
+            // 配置已落盘；响应后异步重载，避免 Web.stop 与当前 HTTP 请求相互等待。
+            tokio::spawn(async move {
+                if let Err(error) = reloader.reload(previous, current).await {
+                    eprintln!("设置已保存，但 MCP/Web 重载失败：{error}");
+                }
+            });
         }
     }
     to_json(saved)
