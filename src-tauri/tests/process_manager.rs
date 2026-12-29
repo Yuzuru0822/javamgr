@@ -13,9 +13,11 @@ use java_mgr::contracts::{
 use java_mgr::process::{
     CommandOutput, CommandRequest, CommandRunner, KillResult, NoopSleep, ProcessCatalog,
     ProcessExit, ProcessManager, ProcessManagerOptions, ProcessOps, ProcessPresence,
-    ProcessSnapshot, SpawnRequest, SpawnedProcess, Spawner, WindowsProcessOps,
+    ProcessSnapshot, RunSpawner, RunStartedHook, SpawnRequest, SpawnedProcess, Spawner,
+    WindowsProcessOps,
 };
 use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 fn project(id: &str, jar_path: &Path) -> Project {
@@ -1234,4 +1236,129 @@ async fn start_result_uses_latest_runtime_status() {
             .get_runtime_state(&harness.project_id)
             .map(|state| state.status)
     );
+}
+
+struct RealCommandSpawner {
+    request: SpawnRequest,
+}
+
+#[async_trait]
+impl Spawner for RealCommandSpawner {
+    async fn spawn(&self, _request: SpawnRequest) -> io::Result<Box<dyn SpawnedProcess>> {
+        RunSpawner::new().spawn(self.request.clone()).await
+    }
+}
+
+fn real_command_manager(
+    harness: &Harness,
+    request: SpawnRequest,
+    run_started_hook: Option<RunStartedHook>,
+) -> ProcessManager {
+    ProcessManager::with_options(
+        harness.catalog.clone(),
+        harness.ops.clone(),
+        Arc::new(RealCommandSpawner { request }),
+        harness.base.join("runs.json"),
+        ProcessManagerOptions {
+            batch_stagger: Duration::ZERO,
+            run_started_hook,
+            ..ProcessManagerOptions::default()
+        },
+    )
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn run_started_hook_receives_real_stdout_and_stderr() {
+    let harness = Harness::new();
+    let request = SpawnRequest {
+        program: PathBuf::from("cmd.exe"),
+        args: vec![
+            "/c".to_owned(),
+            "echo hook-out&echo hook-err 1>&2".to_owned(),
+        ],
+        cwd: harness.base.clone(),
+        env: Default::default(),
+        detached: true,
+        windows_hide: true,
+    };
+    let metadata = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = oneshot::channel();
+    let sender = Arc::new(Mutex::new(Some(tx)));
+    let hook: RunStartedHook = {
+        let metadata = metadata.clone();
+        Arc::new(move |event| {
+            metadata.lock().unwrap().push((
+                event.project_id.clone(),
+                event.run_id.clone(),
+                event.log_source,
+            ));
+            let mut stdout = event.stdout.take().expect("stdout pipe");
+            let mut stderr = event.stderr.take().expect("stderr pipe");
+            let sender = sender.lock().unwrap().take();
+            tokio::spawn(async move {
+                let mut stdout_bytes = Vec::new();
+                let mut stderr_bytes = Vec::new();
+                stdout.read_to_end(&mut stdout_bytes).await.unwrap();
+                stderr.read_to_end(&mut stderr_bytes).await.unwrap();
+                if let Some(sender) = sender {
+                    sender.send((stdout_bytes, stderr_bytes)).unwrap();
+                }
+            });
+        })
+    };
+    let manager = real_command_manager(&harness, request, Some(hook));
+
+    let started = manager.start_project(&harness.project_id).await;
+    assert!(started.ok);
+    let (stdout, stderr) = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("hook did not receive pipe EOF")
+        .unwrap();
+    assert!(String::from_utf8_lossy(&stdout).contains("hook-out"));
+    assert!(String::from_utf8_lossy(&stderr).contains("hook-err"));
+    let seen = metadata.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, harness.project_id);
+    assert_eq!(
+        seen[0].1,
+        manager.current_run_id(&harness.project_id).unwrap()
+    );
+    assert_eq!(seen[0].2, LogSource::Stdout);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn no_run_started_hook_still_drains_large_real_pipes() {
+    let harness = Harness::new();
+    let script = "$s=[Text.StringBuilder]::new().Append('x',262144).ToString(); [Console]::Out.Write($s); [Console]::Error.Write($s)";
+    let request = SpawnRequest {
+        program: PathBuf::from("powershell.exe"),
+        args: vec![
+            "-NoProfile".to_owned(),
+            "-Command".to_owned(),
+            script.to_owned(),
+        ],
+        cwd: harness.base.clone(),
+        env: Default::default(),
+        detached: true,
+        windows_hide: true,
+    };
+    let manager = real_command_manager(&harness, request, None);
+
+    let started = manager.start_project(&harness.project_id).await;
+    assert!(started.ok);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if manager
+                .get_runtime_state(&harness.project_id)
+                .is_some_and(|state| state.status == RunStatus::Stopped)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("process blocked without a run-start hook");
 }
