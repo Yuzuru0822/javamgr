@@ -1,0 +1,334 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use java_mgr::{
+    contracts::{
+        EncodingOverride, LogChunk, LogSource, LogSourceChoice, ReadHistoryParams, SearchParams,
+    },
+    log::{
+        manager::{LogConfigProvider, LogManager, LogManagerOptions, ProjectLogConfig},
+        store::LogStoreLimits,
+    },
+};
+
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "javamgr-log-manager-{name}-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Default)]
+struct TestConfig {
+    projects: RwLock<HashMap<String, ProjectLogConfig>>,
+    limits: RwLock<LogStoreLimits>,
+}
+
+impl TestConfig {
+    fn with_project(id: &str, log_file_path: Option<PathBuf>) -> Self {
+        let config = Self::default();
+        config.set_project(id, log_file_path);
+        config
+    }
+
+    fn set_project(&self, id: &str, log_file_path: Option<PathBuf>) {
+        self.projects.write().unwrap().insert(
+            id.into(),
+            ProjectLogConfig {
+                id: id.into(),
+                log_file_path,
+                encoding_override: EncodingOverride::Auto,
+            },
+        );
+    }
+}
+
+impl LogConfigProvider for TestConfig {
+    fn project(&self, project_id: &str) -> Option<ProjectLogConfig> {
+        self.projects.read().unwrap().get(project_id).cloned()
+    }
+
+    fn log_limits(&self) -> LogStoreLimits {
+        *self.limits.read().unwrap()
+    }
+}
+
+fn options(
+    root: &Path,
+    config: Arc<dyn LogConfigProvider>,
+    chunks: Arc<Mutex<Vec<LogChunk>>>,
+) -> LogManagerOptions {
+    let mut options = LogManagerOptions::new(root, config);
+    options.tail_poll_interval = Duration::from_millis(20);
+    options.batch_flush_interval = Duration::from_millis(40);
+    options.broadcaster = Some(Arc::new(move |chunk| {
+        chunks.lock().unwrap().push(chunk);
+    }));
+    options
+}
+
+fn wait_for(chunks: &Arc<Mutex<Vec<LogChunk>>>, text: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if chunks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|chunk| chunk.lines.iter().any(|line| line == text))
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out waiting for {text}: {:?}", chunks.lock().unwrap());
+}
+
+fn history(manager: &LogManager, project: &str, source: LogSourceChoice) -> Vec<String> {
+    manager
+        .read_history(&ReadHistoryParams {
+            project_id: project.into(),
+            lines: Some(200),
+            source: Some(source),
+        })
+        .unwrap()
+        .lines
+}
+
+#[test]
+fn stdout_threshold_broadcasts_once_marks_once_and_persists_utf8() {
+    let temp = TempDir::new("stdout");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let mark_sink = Arc::clone(&marks);
+    let mut options = options(temp.path(), config.clone(), Arc::clone(&chunks));
+    options.mark_running = Some(Arc::new(move |project| {
+        mark_sink.lock().unwrap().push(project.to_owned());
+    }));
+    let manager = LogManager::with_options(options);
+    manager.start_run("p1", "run-batch").unwrap();
+    let lines: Vec<String> = (1..=100)
+        .map(|index| format!("2026-11-09 10:00:00.{index:03} [INFO] 服务-{index}"))
+        .collect();
+    manager
+        .ingest_stdout("p1", format!("{}\n", lines.join("\n")).as_bytes())
+        .unwrap();
+    assert_eq!(chunks.lock().unwrap().len(), 1);
+    assert_eq!(chunks.lock().unwrap()[0].lines, lines);
+    assert_eq!(chunks.lock().unwrap()[0].source, LogSource::Stdout);
+    assert_eq!(*marks.lock().unwrap(), ["p1"]);
+    manager.ingest_stdout("p1", b"after-threshold\n").unwrap();
+    assert_eq!(*marks.lock().unwrap(), ["p1"]);
+    manager.shutdown().unwrap();
+    let persisted = history(&manager, "p1", LogSourceChoice::Stdout);
+    assert!(persisted.iter().any(|line| line.ends_with("服务-100")));
+    assert!(persisted.contains(&"after-threshold".into()));
+}
+
+#[test]
+fn timer_flushes_small_batches_and_shutdown_drains_unterminated_text() {
+    let temp = TempDir::new("timer");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config, Arc::clone(&chunks)));
+    manager.start_run("p1", "run-timer").unwrap();
+    manager.ingest_stdout("p1", b"out-line-1\n").unwrap();
+    thread::sleep(Duration::from_millis(10));
+    assert!(chunks.lock().unwrap().is_empty());
+    wait_for(&chunks, "out-line-1");
+
+    manager
+        .ingest_stdout("p1", b"partial-without-newline")
+        .unwrap();
+    manager.shutdown().unwrap();
+    assert!(chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|chunk| chunk.lines.contains(&"partial-without-newline".into())));
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["out-line-1", "partial-without-newline"]
+    );
+}
+
+#[test]
+fn file_history_is_broadcast_without_liveness_signal_and_stdout_is_drained() {
+    let temp = TempDir::new("file");
+    let file = temp.join("app.log");
+    fs::write(&file, "old-1\nold-2\n").unwrap();
+    let config = Arc::new(TestConfig::with_project("p1", Some(file.clone())));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let mark_sink = Arc::clone(&marks);
+    let mut options = options(temp.path(), config, Arc::clone(&chunks));
+    options.mark_running = Some(Arc::new(move |project| {
+        mark_sink.lock().unwrap().push(project.to_owned());
+    }));
+    let manager = LogManager::with_options(options);
+    manager.start_run("p1", "run-file").unwrap();
+    wait_for(&chunks, "old-2");
+    assert!(marks.lock().unwrap().is_empty());
+    manager.ingest_stdout("p1", b"console-banner\n").unwrap();
+    assert!(!chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|chunk| chunk.lines.contains(&"console-banner".into())));
+
+    fs::write(&file, "old-1\nold-2\nfresh-run-line\n").unwrap();
+    wait_for(&chunks, "fresh-run-line");
+    assert_eq!(*marks.lock().unwrap(), ["p1"]);
+    assert!(chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|chunk| chunk.lines.contains(&"fresh-run-line".into()))
+        .all(|chunk| chunk.source == LogSource::File));
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn switch_file_to_file_restarts_initial_tail() {
+    let temp = TempDir::new("switch-file");
+    let file_a = temp.join("a.log");
+    let file_b = temp.join("b.log");
+    fs::write(&file_a, "a-1\na-2\n").unwrap();
+    fs::write(&file_b, "b-1\nb-2\n").unwrap();
+    let config = Arc::new(TestConfig::with_project("p1", Some(file_a)));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager =
+        LogManager::with_options(options(temp.path(), config.clone(), Arc::clone(&chunks)));
+    manager.start_run("p1", "run-switch").unwrap();
+    wait_for(&chunks, "a-2");
+    config.set_project("p1", Some(file_b));
+    manager.switch_route("p1").unwrap();
+    wait_for(&chunks, "b-2");
+    assert!(chunks
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|chunk| chunk.lines.contains(&"b-1".into())));
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn switch_file_to_stdout_forwards_and_persists_new_stdout() {
+    let temp = TempDir::new("switch-stdout");
+    let file = temp.join("app.log");
+    fs::write(&file, "f-only-1\n").unwrap();
+    let config = Arc::new(TestConfig::with_project("p1", Some(file)));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager =
+        LogManager::with_options(options(temp.path(), config.clone(), Arc::clone(&chunks)));
+    manager.start_run("p1", "run-f2s").unwrap();
+    wait_for(&chunks, "f-only-1");
+    config.set_project("p1", None);
+    manager.switch_route("p1").unwrap();
+    manager
+        .ingest_stdout("p1", b"after-switch-stdout\n")
+        .unwrap();
+    wait_for(&chunks, "after-switch-stdout");
+    manager.shutdown().unwrap();
+    assert!(history(&manager, "p1", LogSourceChoice::Auto).contains(&"after-switch-stdout".into()));
+}
+
+#[test]
+fn switch_stdout_to_file_flushes_pending_batch_to_old_run() {
+    let temp = TempDir::new("switch-pending");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config.clone(), chunks));
+    manager.start_run("p1", "run-pending").unwrap();
+    manager
+        .ingest_stdout("p1", b"pending-before-route\n")
+        .unwrap();
+    config.set_project("p1", Some(temp.join("external.log")));
+    manager.switch_route("p1").unwrap();
+    manager.shutdown().unwrap();
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["pending-before-route"]
+    );
+}
+
+#[test]
+fn history_and_search_use_configured_file_and_latest_stdout_run() {
+    let temp = TempDir::new("read-search");
+    let file = temp.join("history.log");
+    let lines: Vec<String> = (1..=30).map(|index| format!("h-{index}")).collect();
+    fs::write(&file, format!("{}\n", lines.join("\n"))).unwrap();
+    let config = Arc::new(TestConfig::with_project("p1", Some(file.clone())));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config.clone(), chunks));
+    let tail = manager
+        .read_history(&ReadHistoryParams {
+            project_id: "p1".into(),
+            lines: Some(5),
+            source: Some(LogSourceChoice::Auto),
+        })
+        .unwrap();
+    assert_eq!(tail.source, LogSource::File);
+    assert_eq!(tail.lines, ["h-26", "h-27", "h-28", "h-29", "h-30"]);
+    fs::write(file.with_file_name("history.log.1"), "older TARGET\n").unwrap();
+    let result = manager
+        .search(&SearchParams {
+            project_id: "p1".into(),
+            keyword: Some("target".into()),
+            level: None,
+            start_time: None,
+            end_time: None,
+            max_results: None,
+            context_lines: None,
+        })
+        .unwrap();
+    assert_eq!(result.matches.len(), 1);
+    assert_eq!(result.matches[0].text, "older TARGET");
+
+    config.set_project("p1", None);
+    manager.start_run("p1", "run-history").unwrap();
+    manager
+        .ingest_stdout("p1", b"persist-1\npersist-2\n")
+        .unwrap();
+    manager.shutdown().unwrap();
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Auto),
+        ["persist-1", "persist-2"]
+    );
+}
