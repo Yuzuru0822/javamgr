@@ -1,4 +1,6 @@
+pub mod app;
 pub mod build;
+pub mod commands;
 pub mod config;
 pub mod contracts;
 pub mod error;

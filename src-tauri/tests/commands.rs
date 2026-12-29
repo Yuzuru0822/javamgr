@@ -1,0 +1,919 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use java_mgr::{
+    app::{AppState, NativeHost, PickFileOptions, UpdaterDispatch},
+    commands::{CHANNELS, MCP_TOOLS},
+    config::AppPaths,
+    contracts::{
+        DiscoverySource, Jdk, Maven, Project, RunRecord, Settings, UpdaterState, UpdaterStatus,
+    },
+    error::{AppError, AppResult, IpcErrorCode},
+    process::{KillResult, ProcessOps, ProcessPresence, ProcessSnapshot},
+};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+const CHANNEL_NAMES: [&str; 39] = [
+    "projects:list",
+    "projects:create",
+    "projects:scanJars",
+    "projects:update",
+    "projects:delete",
+    "projects:start",
+    "projects:stop",
+    "projects:restart",
+    "projects:startAll",
+    "projects:stopAll",
+    "jdk:scan",
+    "jdk:list",
+    "jdk:validate",
+    "jdk:add",
+    "jdk:update",
+    "jdk:remove",
+    "maven:scan",
+    "maven:list",
+    "maven:validate",
+    "maven:add",
+    "maven:update",
+    "maven:remove",
+    "build:run",
+    "build:stop",
+    "build:getState",
+    "logs:readHistory",
+    "logs:search",
+    "logs:getStorageInfo",
+    "logs:cleanup",
+    "settings:get",
+    "settings:set",
+    "app:getMcpInfo",
+    "app:getVersion",
+    "app:getEventLoopMetrics",
+    "app:pickFile",
+    "updater:check",
+    "updater:installNow",
+    "updater:getState",
+    "web:getInfo",
+];
+
+const TOOL_NAMES: [&str; 16] = [
+    "list_projects",
+    "get_status",
+    "start_project",
+    "stop_project",
+    "restart_project",
+    "read_logs",
+    "search_logs",
+    "list_jdks",
+    "list_mavens",
+    "create_project",
+    "update_project",
+    "delete_project",
+    "start_all_projects",
+    "stop_all_projects",
+    "scan_jars",
+    "batch_create_projects",
+];
+
+fn project(id: &str, name: &str, jar_path: &str) -> Project {
+    Project {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        jar_path: jar_path.to_owned(),
+        jdk_id: "jdk-1".to_owned(),
+        jvm_args: vec![],
+        program_args: vec![],
+        env_vars: HashMap::new(),
+        log_file_path: None,
+        encoding_override: None,
+        maven_id: None,
+        build_command: None,
+        build_dir: None,
+    }
+}
+
+fn jdk() -> Jdk {
+    Jdk {
+        id: "jdk-1".to_owned(),
+        name: "Test JDK".to_owned(),
+        home_path: r"D:\fake-jdk".to_owned(),
+        version: "17".to_owned(),
+        vendor: "Test".to_owned(),
+        source: DiscoverySource::Manual,
+    }
+}
+
+fn maven() -> Maven {
+    Maven {
+        id: "maven-1".to_owned(),
+        name: "Test Maven".to_owned(),
+        home_path: r"D:\fake-maven".to_owned(),
+        version: "3.9.9".to_owned(),
+        settings_path: Some(r"D:\missing\settings.xml".to_owned()),
+        local_repo_path: None,
+        source: DiscoverySource::Manual,
+    }
+}
+
+#[derive(Default)]
+struct FakeProcessOps {
+    kills: AtomicUsize,
+    kill_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl FakeProcessOps {
+    fn set_kill_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
+        *self.kill_hook.lock().unwrap() = Some(hook);
+    }
+}
+
+#[async_trait]
+impl ProcessOps for FakeProcessOps {
+    fn probe_alive(&self, _pid: u32) -> ProcessPresence {
+        ProcessPresence::Alive
+    }
+
+    async fn query_processes(&self, pids: &[u32]) -> Option<HashMap<u32, ProcessSnapshot>> {
+        Some(
+            pids.iter()
+                .map(|pid| {
+                    (
+                        *pid,
+                        ProcessSnapshot {
+                            name: "java.exe".to_owned(),
+                            start_time_ms: Some(123_456),
+                        },
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    async fn kill_tree(&self, _pid: u32, _timeout: Duration) -> KillResult {
+        self.kills.fetch_add(1, Ordering::SeqCst);
+        if let Some(hook) = self.kill_hook.lock().unwrap().clone() {
+            hook();
+        }
+        KillResult {
+            ok: true,
+            ..KillResult::default()
+        }
+    }
+}
+
+struct Fixture {
+    _root: TempDir,
+    paths: AppPaths,
+    state: Arc<AppState>,
+    ops: Arc<FakeProcessOps>,
+}
+
+async fn write_seed(path: &Path, value: impl serde::Serialize) {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await.unwrap();
+    }
+    tokio::fs::write(path, serde_json::to_vec(&value).unwrap())
+        .await
+        .unwrap();
+}
+
+async fn fixture(projects: Vec<Project>, running: bool) -> Fixture {
+    fixture_with_mavens(projects, vec![], running).await
+}
+
+async fn fixture_with_mavens(projects: Vec<Project>, mavens: Vec<Maven>, running: bool) -> Fixture {
+    let root = TempDir::new().unwrap();
+    let paths = AppPaths::new(root.path());
+    write_seed(&paths.projects_file, &projects).await;
+    write_seed(&paths.jdks_file, vec![jdk()]).await;
+    write_seed(&paths.mavens_file, &mavens).await;
+    if running {
+        write_seed(
+            &paths.runs_file,
+            vec![RunRecord {
+                project_id: projects[0].id.clone(),
+                pid: 4242,
+                start_time: 123_456,
+                log_source: java_mgr::contracts::LogSource::Stdout,
+                run_id: Some("run-fake".to_owned()),
+            }],
+        )
+        .await;
+    }
+    let ops = Arc::new(FakeProcessOps::default());
+    let state = AppState::init_with_paths_and_process_ops(paths.clone(), ops.clone())
+        .await
+        .unwrap();
+    Fixture {
+        _root: root,
+        paths,
+        state,
+        ops,
+    }
+}
+
+fn project_payload(name: &str, jar_path: &str) -> Value {
+    json!({
+        "name": name,
+        "jarPath": jar_path,
+        "jdkId": "jdk-1",
+        "jvmArgs": [],
+        "programArgs": [],
+        "envVars": {}
+    })
+}
+
+fn assert_code<T: std::fmt::Debug>(result: AppResult<T>, code: IpcErrorCode) -> AppError {
+    let error = result.expect_err("operation should fail");
+    assert_eq!(error.code, code, "unexpected error: {error:?}");
+    error
+}
+
+#[test]
+fn channel_and_tool_tables_are_complete() {
+    assert_eq!(CHANNELS, CHANNEL_NAMES);
+    assert_eq!(MCP_TOOLS, TOOL_NAMES);
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("projects:"))
+            .count(),
+        10
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("jdk:"))
+            .count(),
+        6
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("maven:"))
+            .count(),
+        6
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("build:"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("logs:"))
+            .count(),
+        4
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("settings:"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("app:"))
+            .count(),
+        4
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("updater:"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        CHANNELS
+            .iter()
+            .filter(|name| name.starts_with("web:"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn unknown_channel_and_tool_return_not_implemented() {
+    let fixture = fixture(vec![], false).await;
+    assert_code(
+        fixture.state.dispatch("projects:nope", json!({})).await,
+        IpcErrorCode::NotImplemented,
+    );
+    assert_code(
+        fixture.state.call_mcp_tool("no_such_tool", json!({})).await,
+        IpcErrorCode::NotImplemented,
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn every_parameterized_channel_rejects_unknown_fields() {
+    let fixture = fixture(vec![], false).await;
+    let channels = [
+        "projects:create",
+        "projects:scanJars",
+        "projects:update",
+        "projects:delete",
+        "projects:start",
+        "projects:stop",
+        "projects:restart",
+        "jdk:validate",
+        "jdk:add",
+        "jdk:update",
+        "jdk:remove",
+        "maven:validate",
+        "maven:add",
+        "maven:update",
+        "maven:remove",
+        "build:run",
+        "build:stop",
+        "build:getState",
+        "logs:readHistory",
+        "logs:search",
+        "logs:cleanup",
+        "settings:set",
+        "app:pickFile",
+    ];
+    for channel in channels {
+        assert_code(
+            fixture
+                .state
+                .dispatch(channel, json!({"misspelledField": true}))
+                .await,
+            IpcErrorCode::ValidationError,
+        );
+    }
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn project_ipc_create_is_strict_and_update_is_full_replacement() {
+    let fixture = fixture(vec![], false).await;
+    let mut create = project_payload("IPC project", r"D:\apps\ipc.jar");
+    create["logFilePath"] = json!(r"D:\logs\ipc.log");
+    create["encodingOverride"] = json!("utf8");
+    create["id"] = json!("client-supplied");
+    assert_code(
+        fixture
+            .state
+            .dispatch("projects:create", create.clone())
+            .await,
+        IpcErrorCode::ValidationError,
+    );
+
+    create.as_object_mut().unwrap().remove("id");
+    let created = fixture
+        .state
+        .dispatch("projects:create", create)
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["logFilePath"], r"D:\logs\ipc.log");
+
+    let mut update = project_payload("IPC renamed", r"D:\apps\new.jar");
+    update["id"] = json!(id);
+    let updated = fixture
+        .state
+        .dispatch("projects:update", update)
+        .await
+        .unwrap();
+    assert_eq!(updated["name"], "IPC renamed");
+    assert!(updated.get("logFilePath").is_none());
+    assert!(updated.get("encodingOverride").is_none());
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn running_project_delete_requires_confirmation_and_stops_before_delete() {
+    let seeded = project("p-running", "Running", r"D:\apps\running.jar");
+    let fixture = fixture(vec![seeded], true).await;
+    let listed = fixture
+        .state
+        .dispatch("projects:list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["status"], "RUNNING");
+
+    let error = assert_code(
+        fixture
+            .state
+            .dispatch("projects:delete", json!({"id":"p-running","confirm":false}))
+            .await,
+        IpcErrorCode::Conflict,
+    );
+    assert_eq!(error.details.as_ref().unwrap()["status"], "RUNNING");
+    assert_eq!(fixture.ops.kills.load(Ordering::SeqCst), 0);
+
+    let weak: Weak<AppState> = Arc::downgrade(&fixture.state);
+    fixture.ops.set_kill_hook(Arc::new(move || {
+        let state = weak.upgrade().unwrap();
+        let projects = state.store().projects_snapshot();
+        assert!(projects.iter().any(|project| project.id == "p-running"));
+    }));
+    let deleted = fixture
+        .state
+        .dispatch("projects:delete", json!({"id":"p-running","confirm":true}))
+        .await
+        .unwrap();
+    assert_eq!(deleted, Value::Null);
+    assert_eq!(fixture.ops.kills.load(Ordering::SeqCst), 1);
+    assert!(fixture.state.store().projects_snapshot().is_empty());
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn settings_patch_merges_and_enforces_every_numeric_range() {
+    let fixture = fixture(vec![], false).await;
+    let original = fixture
+        .state
+        .dispatch("settings:get", json!({}))
+        .await
+        .unwrap();
+    let saved = fixture
+        .state
+        .dispatch("settings:set", json!({"tailInitialLines": 50}))
+        .await
+        .unwrap();
+    assert_eq!(saved["tailInitialLines"], 50);
+    assert_eq!(saved["mcpPort"], original["mcpPort"]);
+    assert_eq!(saved["webEnabled"], original["webEnabled"]);
+    let noop = fixture
+        .state
+        .dispatch("settings:set", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(noop, saved);
+
+    let invalid = [
+        json!({"mcpPort": 0}),
+        json!({"mcpPort": 65536}),
+        json!({"webPort": 0}),
+        json!({"startupGraceSeconds": 601}),
+        json!({"pollIntervalSeconds": 4}),
+        json!({"pollIntervalSeconds": 11}),
+        json!({"tailInitialLines": 10001}),
+        json!({"logMaxFileMb": 1025}),
+        json!({"logMaxRotations": 11}),
+        json!({"logRunsToKeep": 101}),
+        json!({"logRetentionDays": 366}),
+        json!({"logMaxTotalMb": 1048577}),
+        json!({"tailInitialLines": 1.5}),
+        json!({"scanRoots": ["ok", ""]}),
+    ];
+    for patch in invalid {
+        assert_code(
+            fixture.state.dispatch("settings:set", patch).await,
+            IpcErrorCode::ValidationError,
+        );
+    }
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_resolver_supports_id_exact_case_insensitive_and_unique_prefix() {
+    let projects = vec![
+        project("id-alpha", "Alpha", r"D:\apps\alpha.jar"),
+        project("id-alphabet", "alphabet", r"D:\apps\alphabet.jar"),
+        project("id-beta", "Beta", r"D:\apps\beta.jar"),
+        project("id-dup-1", "Dup", r"D:\apps\dup-1.jar"),
+        project("id-dup-2", "Dup", r"D:\apps\dup-2.jar"),
+    ];
+    let fixture = fixture(projects, false).await;
+    for (query, expected) in [
+        ("id-alpha", "id-alpha"),
+        ("Alpha", "id-alpha"),
+        ("ALPHA", "id-alpha"),
+        ("bet", "id-beta"),
+    ] {
+        let status = fixture
+            .state
+            .call_mcp_tool("get_status", json!({"project": query}))
+            .await
+            .unwrap();
+        assert_eq!(status["id"], expected);
+        assert_eq!(status["status"], "STOPPED");
+    }
+    assert_code(
+        fixture
+            .state
+            .call_mcp_tool("get_status", json!({"project":"Alph"}))
+            .await,
+        IpcErrorCode::Conflict,
+    );
+    assert_code(
+        fixture
+            .state
+            .call_mcp_tool("get_status", json!({"project":"Dup"}))
+            .await,
+        IpcErrorCode::Conflict,
+    );
+    let missing = assert_code(
+        fixture
+            .state
+            .call_mcp_tool("get_status", json!({"project":"missing"}))
+            .await,
+        IpcErrorCode::NotFound,
+    );
+    assert!(missing.message.contains("Alpha"));
+    let empty = assert_code(
+        fixture
+            .state
+            .call_mcp_tool("get_status", json!({"project":"  "}))
+            .await,
+        IpcErrorCode::ValidationError,
+    );
+    assert!(
+        empty.message.contains("Alpha"),
+        "empty resolver must include candidates"
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_create_defaults_and_update_preserves_or_creates_tri_state() {
+    let fixture = fixture(vec![], false).await;
+    let created = fixture
+        .state
+        .call_mcp_tool(
+            "create_project",
+            json!({
+                "name":"MCP project",
+                "jarPath":r"D:\apps\mcp.jar",
+                "jdkId":"jdk-1",
+                "logFilePath":r"D:\logs\mcp.log",
+                "encodingOverride":"gbk"
+            }),
+        )
+        .await
+        .unwrap();
+    let id = created["created"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["created"]["jvmArgs"], json!([]));
+    assert_eq!(created["created"]["programArgs"], json!([]));
+    assert_eq!(created["created"]["envVars"], json!({}));
+
+    let updated = fixture
+        .state
+        .call_mcp_tool("update_project", json!({"project":id,"name":"MCP renamed"}))
+        .await
+        .unwrap();
+    assert_eq!(updated["updated"]["logFilePath"], r"D:\logs\mcp.log");
+    assert_eq!(updated["updated"]["encodingOverride"], "gbk");
+    assert_eq!(updated["updated"]["name"], "MCP renamed");
+
+    let cleared = fixture
+        .state
+        .call_mcp_tool(
+            "update_project",
+            json!({"project":"MCP renamed","logFilePath":null,"encodingOverride":null}),
+        )
+        .await
+        .unwrap();
+    assert!(cleared["updated"].get("logFilePath").is_none());
+    assert!(cleared["updated"].get("encodingOverride").is_none());
+
+    let deleted = fixture
+        .state
+        .call_mcp_tool(
+            "delete_project",
+            json!({"project":"MCP renamed","confirm":false}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deleted["deleted"]["name"], "MCP renamed");
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_batch_create_skips_existing_and_continues_after_item_failure() {
+    let root = TempDir::new().unwrap();
+    let existing = root
+        .path()
+        .join("existing.jar")
+        .to_string_lossy()
+        .into_owned();
+    let valid = root.path().join("valid.jar").to_string_lossy().into_owned();
+    let seeded = project("p-existing", "Existing", &existing);
+    let fixture = fixture(vec![seeded], false).await;
+    let batch = fixture
+        .state
+        .call_mcp_tool(
+            "batch_create_projects",
+            json!({"projects":[
+                {"name":"Duplicate existing","jarPath":existing,"jdkId":"jdk-1"},
+                {"name":"Valid","jarPath":valid,"jdkId":"jdk-1"},
+                {"name":"Bad JDK","jarPath":r"D:\apps\bad.jar","jdkId":"missing"},
+                {"name":"Duplicate within batch","jarPath":valid,"jdkId":"jdk-1"}
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["created"], 1);
+    assert_eq!(batch["skipped"], 2);
+    assert_eq!(batch["failed"], 1);
+    assert_eq!(batch["results"].as_array().unwrap().len(), 4);
+    assert_eq!(batch["results"][0]["skipped"], true);
+    assert!(batch["results"][1]["id"].is_string());
+    assert_eq!(batch["results"][2]["ok"], false);
+    assert_eq!(batch["results"][3]["skipped"], true);
+    assert_code(
+        fixture
+            .state
+            .call_mcp_tool("batch_create_projects", json!({"projects":[]}))
+            .await,
+        IpcErrorCode::ValidationError,
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn jar_scan_and_log_tools_share_dispatcher_business_behavior() {
+    let root = TempDir::new().unwrap();
+    tokio::fs::write(root.path().join("demo.jar"), b"fake jar")
+        .await
+        .unwrap();
+    let log_path = root.path().join("app.log");
+    tokio::fs::write(&log_path, "INFO first\nERROR second\n")
+        .await
+        .unwrap();
+    let mut seeded = project("p-logs", "Logs", r"D:\apps\logs.jar");
+    seeded.log_file_path = Some(log_path.to_string_lossy().into_owned());
+    let fixture = fixture(vec![seeded], false).await;
+
+    let scanned = fixture
+        .state
+        .call_mcp_tool("scan_jars", json!({"rootDir":root.path()}))
+        .await
+        .unwrap();
+    assert_eq!(scanned["jars"][0]["suggestedName"], "demo");
+    assert_eq!(scanned["jars"][0]["alreadyManaged"], false);
+
+    let history = fixture
+        .state
+        .call_mcp_tool("read_logs", json!({"project":"Logs"}))
+        .await
+        .unwrap();
+    assert_eq!(history["source"], "file");
+    assert_eq!(history["lines"], json!(["INFO first", "ERROR second"]));
+    let search = fixture
+        .state
+        .call_mcp_tool(
+            "search_logs",
+            json!({"project":"p-logs","keyword":"second"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(search["matches"].as_array().unwrap().len(), 1);
+    fixture.state.shutdown().await.unwrap();
+}
+
+struct FakeNativeHost;
+
+#[async_trait]
+impl NativeHost for FakeNativeHost {
+    async fn pick_file(&self, _options: PickFileOptions) -> AppResult<Option<String>> {
+        Ok(Some(r"D:\chosen\demo.jar".to_owned()))
+    }
+}
+
+struct FakeUpdater;
+
+#[async_trait]
+impl UpdaterDispatch for FakeUpdater {
+    async fn check(&self) -> AppResult<UpdaterStatus> {
+        Ok(UpdaterStatus {
+            state: UpdaterState::Idle,
+            version: None,
+            percent: None,
+            transferred: None,
+            total: None,
+            bytes_per_second: None,
+            error: None,
+        })
+    }
+
+    async fn install(&self) -> AppResult<()> {
+        Ok(())
+    }
+
+    fn state(&self) -> UpdaterStatus {
+        UpdaterStatus {
+            state: UpdaterState::NotAvailable,
+            version: Some("0.8.1".to_owned()),
+            percent: None,
+            transferred: None,
+            total: None,
+            bytes_per_second: None,
+            error: None,
+        }
+    }
+}
+
+#[tokio::test]
+async fn desktop_traits_are_explicit_until_registered() {
+    let fixture = fixture(vec![], false).await;
+    for channel in [
+        "updater:check",
+        "updater:installNow",
+        "updater:getState",
+        "app:pickFile",
+    ] {
+        assert_code(
+            fixture.state.dispatch(channel, json!({})).await,
+            IpcErrorCode::NotImplemented,
+        );
+    }
+    fixture.state.set_native_host(Arc::new(FakeNativeHost));
+    fixture.state.set_updater(Arc::new(FakeUpdater));
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("app:pickFile", json!({}))
+            .await
+            .unwrap(),
+        json!(r"D:\chosen\demo.jar")
+    );
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("updater:getState", json!({}))
+            .await
+            .unwrap()["state"],
+        "not-available"
+    );
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("updater:installNow", json!({}))
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn lightweight_host_accessors_and_metrics_keep_contract_shape() {
+    let fixture = fixture(vec![], false).await;
+    assert_eq!(fixture.state.version(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(fixture.state.paths(), &fixture.paths);
+    assert_eq!(fixture.state.mcp_port_file(), fixture.paths.mcp_port_file);
+    assert!(fixture.state.bridge_command().contains("--mcp-stdio"));
+    assert!(fixture
+        .state
+        .web_root()
+        .ends_with(PathBuf::from("out/renderer")));
+    let version = fixture
+        .state
+        .dispatch("app:getVersion", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(version, json!(env!("CARGO_PKG_VERSION")));
+    let metrics = fixture
+        .state
+        .dispatch("app:getEventLoopMetrics", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        metrics,
+        json!({"lastMs":0.0,"p95Ms":0.0,"samples":0,"windowMs":30000,"sustainedHigh":false})
+    );
+    let mcp = fixture.state.mcp_info();
+    assert_eq!(mcp.port, Settings::default().mcp_port);
+    assert!(!mcp.enabled);
+    let web = fixture.state.web_info();
+    assert_eq!(web.port, Settings::default().web_port);
+    assert!(!web.enabled);
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn process_free_read_channels_and_build_state_have_legacy_shapes() {
+    let fixture = fixture(vec![], false).await;
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("projects:list", json!({}))
+            .await
+            .unwrap(),
+        json!([])
+    );
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("projects:startAll", json!({}))
+            .await
+            .unwrap(),
+        json!({"results":[]})
+    );
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("projects:stopAll", json!({}))
+            .await
+            .unwrap(),
+        json!({"results":[]})
+    );
+    assert!(fixture
+        .state
+        .dispatch("jdk:list", json!({}))
+        .await
+        .unwrap()
+        .is_array());
+    assert!(fixture
+        .state
+        .dispatch("maven:list", json!({}))
+        .await
+        .unwrap()
+        .is_array());
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("build:getState", json!({"projectId":"p1"}))
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    assert_eq!(
+        fixture
+            .state
+            .dispatch("build:stop", json!({"projectId":"p1"}))
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    assert!(fixture
+        .state
+        .dispatch("app:getMcpInfo", json!({}))
+        .await
+        .unwrap()["bridgeCommand"]
+        .is_string());
+    assert!(fixture
+        .state
+        .dispatch("web:getInfo", json!({}))
+        .await
+        .unwrap()["url"]
+        .is_string());
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn ipc_log_search_allows_empty_optional_keyword() {
+    let root = TempDir::new().unwrap();
+    let log_path = root.path().join("app.log");
+    tokio::fs::write(&log_path, "INFO first\nERROR second\n")
+        .await
+        .unwrap();
+    let mut seeded = project("p-search", "Search", r"D:\apps\search.jar");
+    seeded.log_file_path = Some(log_path.to_string_lossy().into_owned());
+    let fixture = fixture(vec![seeded], false).await;
+    let result = fixture
+        .state
+        .dispatch("logs:search", json!({"projectId":"p-search","keyword":""}))
+        .await
+        .unwrap();
+    assert_eq!(result["matches"].as_array().unwrap().len(), 2);
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn log_cleanup_rejects_explicit_null_scope() {
+    let fixture = fixture(vec![], false).await;
+    assert_code(
+        fixture
+            .state
+            .dispatch("logs:cleanup", json!({"scope":null}))
+            .await,
+        IpcErrorCode::ValidationError,
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn maven_name_update_does_not_revalidate_stored_settings_path() {
+    let fixture = fixture_with_mavens(vec![], vec![maven()], false).await;
+    let updated = fixture
+        .state
+        .dispatch(
+            "maven:update",
+            json!({"id":"maven-1","homePath":r"D:\fake-maven","name":"Renamed Maven"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated[0]["name"], "Renamed Maven");
+    assert_eq!(updated[0]["settingsPath"], r"D:\missing\settings.xml");
+    fixture.state.shutdown().await.unwrap();
+}

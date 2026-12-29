@@ -233,6 +233,51 @@ impl ConfigStore {
         result.map_err(|error| internal(format!("config writer failed during shutdown: {error}")))
     }
 
+    /// Committed, lock-free read snapshots for synchronous service adapters.
+    /// The watch receiver never waits for the filesystem writer actor.
+    pub fn projects_snapshot(&self) -> Vec<Project> {
+        self.snapshot.borrow().projects.clone()
+    }
+
+    pub fn project_snapshot(&self, project_id: &str) -> Option<Project> {
+        self.snapshot
+            .borrow()
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned()
+    }
+
+    pub fn jdks_snapshot(&self) -> Vec<Jdk> {
+        self.snapshot.borrow().jdks.clone()
+    }
+
+    pub fn jdk_snapshot(&self, jdk_id: &str) -> Option<Jdk> {
+        self.snapshot
+            .borrow()
+            .jdks
+            .iter()
+            .find(|jdk| jdk.id == jdk_id)
+            .cloned()
+    }
+
+    pub fn mavens_snapshot(&self) -> Vec<Maven> {
+        self.snapshot.borrow().mavens.clone()
+    }
+
+    pub fn maven_snapshot(&self, maven_id: &str) -> Option<Maven> {
+        self.snapshot
+            .borrow()
+            .mavens
+            .iter()
+            .find(|maven| maven.id == maven_id)
+            .cloned()
+    }
+
+    pub fn settings_snapshot(&self) -> Settings {
+        self.snapshot.borrow().settings.clone()
+    }
+
     pub async fn list_projects(&self) -> Vec<Project> {
         self.snapshot.borrow().projects.clone()
     }
