@@ -117,11 +117,23 @@ enum WriterCommand {
     Shutdown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShutdownPhase {
+    Open,
+    Closing,
+    Closed,
+}
+
+struct ActorState {
+    phase: ShutdownPhase,
+    handle: Option<JoinHandle<()>>,
+}
+
 /// A single writer actor serializes mutations; reads clone a committed watch snapshot.
 pub struct ConfigStore {
     writer: mpsc::Sender<WriterCommand>,
     snapshot: watch::Receiver<Arc<State>>,
-    actor: Mutex<Option<JoinHandle<()>>>,
+    actor: Mutex<ActorState>,
 }
 
 impl fmt::Debug for ConfigStore {
@@ -150,7 +162,10 @@ impl ConfigStore {
         Ok(Arc::new(Self {
             writer,
             snapshot,
-            actor: Mutex::new(Some(actor)),
+            actor: Mutex::new(ActorState {
+                phase: ShutdownPhase::Open,
+                handle: Some(actor),
+            }),
         }))
     }
 
@@ -184,23 +199,37 @@ impl ConfigStore {
             .map_err(|_| internal("config writer returned an unexpected result type"))
     }
 
-    /// Close the shared queue, drain accepted commands, and wait for actor exit.
-    /// Arc clones observe the same closed channel; concurrent shutdown calls
-    /// serialize on the handle slot and return only after the actor has finished.
+    /// Close the shared queue once, drain accepted commands, and wait for actor exit.
+    /// Cancelling a caller cannot lose the Closing state: every Arc retry waits
+    /// the same retained JoinHandle instead of sending another control command.
     pub async fn shutdown(&self) -> AppResult<()> {
         let mut actor = self.actor.lock().await;
-        if actor.is_none() {
+        if actor.phase == ShutdownPhase::Closed {
             return Ok(());
         }
-        self.writer
-            .send(WriterCommand::Shutdown)
-            .await
-            .map_err(|_| internal("config writer is unavailable during shutdown"))?;
-        let result = match actor.as_mut() {
+        if actor.phase == ShutdownPhase::Open {
+            match self.writer.reserve().await {
+                Ok(permit) => {
+                    // Permit::send is synchronous. No cancellation point exists
+                    // between queueing the command and recording Closing.
+                    permit.send(WriterCommand::Shutdown);
+                }
+                Err(_) => {
+                    // A closed channel still requires waiting for the actor;
+                    // reserve errors must not bypass the retained JoinHandle.
+                }
+            }
+            actor.phase = ShutdownPhase::Closing;
+        }
+        let result = match actor.handle.as_mut() {
             Some(handle) => handle.await,
-            None => return Ok(()),
+            None => {
+                actor.phase = ShutdownPhase::Closed;
+                return Ok(());
+            }
         };
-        actor.take();
+        actor.handle.take();
+        actor.phase = ShutdownPhase::Closed;
         result.map_err(|error| internal(format!("config writer failed during shutdown: {error}")))
     }
 
@@ -842,5 +871,120 @@ mod tests {
             .unwrap_err();
         assert!(rejected.message.contains("unavailable"));
         surviving_clone.shutdown().await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelled_shutdown_retry_waits_for_existing_actor() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::new(root.path());
+        let store = ConfigStore::init(paths.clone()).await.unwrap();
+        let settings_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.settings_file)
+            .unwrap();
+        let projects_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.projects_file)
+            .unwrap();
+        let settings_write = queue_settings_write(&store, "before_shutdown", true, 7788).await;
+        let settings_temp = with_suffix(&paths.settings_file, ".tmp");
+        for _ in 0..100 {
+            if settings_temp.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(settings_temp.exists());
+
+        let first_shutdown = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.shutdown().await }
+        });
+        // The actor is blocked in persistence, so reduced sender capacity
+        // proves the first shutdown control command is queued.
+        for _ in 0..100 {
+            if store.writer.capacity() < 32 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(store.writer.capacity() < 32);
+        first_shutdown.abort();
+        assert!(first_shutdown.await.unwrap_err().is_cancelled());
+
+        // This command is accepted after the shutdown marker but before the
+        // actor closes the channel. It keeps the actor busy after closure.
+        let (project_response, project_result) = oneshot::channel();
+        store
+            .writer
+            .send(WriterCommand::Write(WriteCommand {
+                operation_name: "after_shutdown_marker",
+                operation: Box::new(|current| {
+                    let project = project_from_input(
+                        "queued-before-close".to_owned(),
+                        ProjectInput {
+                            id: None,
+                            name: "QueuedBeforeClose".to_owned(),
+                            jar_path: "queued.jar".to_owned(),
+                            jdk_id: "jdk".to_owned(),
+                            jvm_args: vec![],
+                            program_args: vec![],
+                            env_vars: HashMap::new(),
+                            log_file_path: None,
+                            encoding_override: None,
+                            maven_id: None,
+                            build_command: None,
+                            build_dir: None,
+                        },
+                    );
+                    let mut next = current.clone();
+                    next.projects.push(project);
+                    Ok(WriteOutcome {
+                        next,
+                        file: StoreFile::Projects,
+                        result: Box::new(()),
+                    })
+                }),
+                response: project_response,
+            }))
+            .await
+            .unwrap();
+        drop(settings_guard);
+
+        let projects_temp = with_suffix(&paths.projects_file, ".tmp");
+        for _ in 0..100 {
+            if store.writer.is_closed() && projects_temp.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(store.writer.is_closed());
+        assert!(projects_temp.exists());
+
+        let retry = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.shutdown().await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let retry_finished_early = retry.is_finished();
+        drop(projects_guard);
+
+        settings_write.await.unwrap().unwrap();
+        project_result.await.unwrap().unwrap();
+        let retry_result = retry.await.unwrap();
+        assert!(
+            !retry_finished_early,
+            "retry returned before the already-closing actor finished"
+        );
+        retry_result.unwrap();
+        assert_eq!(store.list_projects().await.len(), 1);
+        store.shutdown().await.unwrap();
     }
 }
