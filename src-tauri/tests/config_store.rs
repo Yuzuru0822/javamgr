@@ -570,3 +570,67 @@ async fn corrupt_backup_failure_writes_eprintln_diagnostic() {
         "missing backup failure diagnostic\nstdout: {stdout}\nstderr: {stderr}"
     );
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn dropped_caller_persistence_failure_logs_operation_and_error() {
+    const ROOT_ENV: &str = "JAVAMGR_TEST_DROPPED_CALLER_ROOT";
+    if let Ok(root) = std::env::var(ROOT_ENV) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::Duration;
+
+        let paths = AppPaths::new(root);
+        let store = ConfigStore::init(paths.clone()).await.unwrap();
+        let _destination_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.projects_file)
+            .unwrap();
+        let caller = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.create_project(project_input("DroppedCaller")).await }
+        });
+        let temp = {
+            let mut value = paths.projects_file.as_os_str().to_owned();
+            value.push(".tmp");
+            std::path::PathBuf::from(value)
+        };
+        let mut temp_observed = false;
+        for _ in 0..100 {
+            if temp.exists() {
+                temp_observed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(temp_observed, "writer never reached persistence");
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+        // Keep the destination locked until all rename retries and the failed
+        // response send have completed.
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(store.list_projects().await.is_empty());
+        return;
+    }
+
+    let root = TempDir::new().unwrap();
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("dropped_caller_persistence_failure_logs_operation_and_error")
+        .arg("--nocapture")
+        .env(ROOT_ENV, root.path())
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "dropped caller child failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("create_project") && stderr.contains("failed to rename"),
+        "missing operation or persistence error\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}

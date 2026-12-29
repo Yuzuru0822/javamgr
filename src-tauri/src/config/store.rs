@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::AppPaths;
@@ -106,14 +107,21 @@ struct WriteOutcome {
 }
 
 struct WriteCommand {
+    operation_name: &'static str,
     operation: WriteOperation,
     response: oneshot::Sender<AppResult<BoxedWriteResult>>,
 }
 
+enum WriterCommand {
+    Write(WriteCommand),
+    Shutdown,
+}
+
 /// A single writer actor serializes mutations; reads clone a committed watch snapshot.
 pub struct ConfigStore {
-    writer: mpsc::Sender<WriteCommand>,
+    writer: mpsc::Sender<WriterCommand>,
     snapshot: watch::Receiver<Arc<State>>,
+    actor: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl fmt::Debug for ConfigStore {
@@ -138,18 +146,23 @@ impl ConfigStore {
         });
         let (writer, commands) = mpsc::channel(32);
         let (snapshot_writer, snapshot) = watch::channel(Arc::clone(&initial));
-        tokio::spawn(run_writer(paths, commands, snapshot_writer, initial));
-        Ok(Arc::new(Self { writer, snapshot }))
+        let actor = tokio::spawn(run_writer(paths, commands, snapshot_writer, initial));
+        Ok(Arc::new(Self {
+            writer,
+            snapshot,
+            actor: Mutex::new(Some(actor)),
+        }))
     }
 
-    async fn write<T, F>(&self, operation: F) -> AppResult<T>
+    async fn write<T, F>(&self, operation_name: &'static str, operation: F) -> AppResult<T>
     where
         T: Send + 'static,
         F: FnOnce(&State) -> AppResult<(State, StoreFile, T)> + Send + 'static,
     {
         let (response, result) = oneshot::channel();
         self.writer
-            .send(WriteCommand {
+            .send(WriterCommand::Write(WriteCommand {
+                operation_name,
                 operation: Box::new(move |current| {
                     let (next, file, value) = operation(current)?;
                     Ok(WriteOutcome {
@@ -159,7 +172,7 @@ impl ConfigStore {
                     })
                 }),
                 response,
-            })
+            }))
             .await
             .map_err(|_| internal("config writer is unavailable"))?;
         let result = result
@@ -171,13 +184,33 @@ impl ConfigStore {
             .map_err(|_| internal("config writer returned an unexpected result type"))
     }
 
+    /// Close the shared queue, drain accepted commands, and wait for actor exit.
+    /// Arc clones observe the same closed channel; concurrent shutdown calls
+    /// serialize on the handle slot and return only after the actor has finished.
+    pub async fn shutdown(&self) -> AppResult<()> {
+        let mut actor = self.actor.lock().await;
+        if actor.is_none() {
+            return Ok(());
+        }
+        self.writer
+            .send(WriterCommand::Shutdown)
+            .await
+            .map_err(|_| internal("config writer is unavailable during shutdown"))?;
+        let result = match actor.as_mut() {
+            Some(handle) => handle.await,
+            None => return Ok(()),
+        };
+        actor.take();
+        result.map_err(|error| internal(format!("config writer failed during shutdown: {error}")))
+    }
+
     pub async fn list_projects(&self) -> Vec<Project> {
         self.snapshot.borrow().projects.clone()
     }
 
     pub async fn create_project(&self, input: ProjectInput) -> AppResult<Project> {
         let project = project_from_input(Uuid::new_v4().to_string(), input);
-        self.write(move |current| {
+        self.write("create_project", move |current| {
             let mut next = current.clone();
             next.projects.push(project.clone());
             Ok((next, StoreFile::Projects, project))
@@ -192,7 +225,7 @@ impl ConfigStore {
             details: None,
         })?;
         let updated = project_from_input(id.clone(), input);
-        self.write(move |current| {
+        self.write("update_project", move |current| {
             let Some(index) = current.projects.iter().position(|project| project.id == id) else {
                 return Err(not_found(format!("项目不存在：{id}")));
             };
@@ -205,7 +238,7 @@ impl ConfigStore {
 
     pub async fn delete_project(&self, id: &str) -> AppResult<Project> {
         let id = id.to_owned();
-        self.write(move |current| {
+        self.write("delete_project", move |current| {
             let Some(index) = current.projects.iter().position(|project| project.id == id) else {
                 return Err(not_found(format!("项目不存在：{id}")));
             };
@@ -230,7 +263,7 @@ impl ConfigStore {
             vendor: input.vendor,
             source: input.source,
         };
-        self.write(move |current| {
+        self.write("add_jdk", move |current| {
             let mut next = current.clone();
             next.jdks.push(jdk.clone());
             Ok((next, StoreFile::Jdks, jdk))
@@ -239,7 +272,7 @@ impl ConfigStore {
     }
 
     pub async fn update_jdk(&self, jdk: Jdk) -> AppResult<Jdk> {
-        self.write(move |current| {
+        self.write("update_jdk", move |current| {
             let Some(index) = current.jdks.iter().position(|item| item.id == jdk.id) else {
                 return Err(not_found(format!("JDK 不存在：{}", jdk.id)));
             };
@@ -251,7 +284,7 @@ impl ConfigStore {
     }
 
     pub async fn replace_jdks(&self, jdks: Vec<Jdk>) -> AppResult<Vec<Jdk>> {
-        self.write(move |current| {
+        self.write("replace_jdks", move |current| {
             let mut next = current.clone();
             next.jdks = jdks.clone();
             Ok((next, StoreFile::Jdks, jdks))
@@ -261,7 +294,7 @@ impl ConfigStore {
 
     pub async fn remove_jdk(&self, id: &str) -> AppResult<Jdk> {
         let id = id.to_owned();
-        self.write(move |current| {
+        self.write("remove_jdk", move |current| {
             let Some(index) = current.jdks.iter().position(|jdk| jdk.id == id) else {
                 return Err(not_found(format!("JDK 不存在：{id}")));
             };
@@ -305,7 +338,7 @@ impl ConfigStore {
             local_repo_path: input.local_repo_path,
             source: input.source,
         };
-        self.write(move |current| {
+        self.write("add_maven", move |current| {
             let mut next = current.clone();
             next.mavens.push(maven.clone());
             Ok((next, StoreFile::Mavens, maven))
@@ -314,7 +347,7 @@ impl ConfigStore {
     }
 
     pub async fn update_maven(&self, maven: Maven) -> AppResult<Maven> {
-        self.write(move |current| {
+        self.write("update_maven", move |current| {
             let Some(index) = current.mavens.iter().position(|item| item.id == maven.id) else {
                 return Err(not_found(format!("Maven 不存在：{}", maven.id)));
             };
@@ -326,7 +359,7 @@ impl ConfigStore {
     }
 
     pub async fn replace_mavens(&self, mavens: Vec<Maven>) -> AppResult<Vec<Maven>> {
-        self.write(move |current| {
+        self.write("replace_mavens", move |current| {
             let mut next = current.clone();
             next.mavens = mavens.clone();
             Ok((next, StoreFile::Mavens, mavens))
@@ -336,7 +369,7 @@ impl ConfigStore {
 
     pub async fn remove_maven(&self, id: &str) -> AppResult<Maven> {
         let id = id.to_owned();
-        self.write(move |current| {
+        self.write("remove_maven", move |current| {
             let Some(index) = current.mavens.iter().position(|maven| maven.id == id) else {
                 return Err(not_found(format!("Maven 不存在：{id}")));
             };
@@ -371,7 +404,7 @@ impl ConfigStore {
     }
 
     pub async fn set_settings(&self, patch: SettingsPatch) -> AppResult<Settings> {
-        self.write(move |current| {
+        self.write("set_settings", move |current| {
             let mut settings = current.settings.clone();
             macro_rules! apply_patch {
                 ($($field:ident),+ $(,)?) => {
@@ -409,12 +442,22 @@ impl ConfigStore {
 
 async fn run_writer(
     paths: AppPaths,
-    mut commands: mpsc::Receiver<WriteCommand>,
+    mut commands: mpsc::Receiver<WriterCommand>,
     snapshot: watch::Sender<Arc<State>>,
     mut current: Arc<State>,
 ) {
     while let Some(command) = commands.recv().await {
+        let command = match command {
+            WriterCommand::Write(command) => command,
+            WriterCommand::Shutdown => {
+                // Closing the receiver side closes the shared channel for all
+                // Arc holders. recv() still yields every already-accepted item.
+                commands.close();
+                continue;
+            }
+        };
         let WriteCommand {
+            operation_name,
             operation,
             response,
         } = command;
@@ -438,8 +481,14 @@ async fn run_writer(
             }
             Err(error) => Err(error),
         };
-        // A dropped caller must not cancel the already-accepted mutation.
-        let _ = response.send(result);
+        // A dropped caller must not cancel the accepted mutation. If it also
+        // hides an error, retain a diagnostic instead of losing both pieces.
+        if let Err(Err(error)) = response.send(result) {
+            eprintln!(
+                "[config-store] 写操作 {operation_name} 失败且调用方已丢弃：code={:?}, message={error}",
+                error.code
+            );
+        }
     }
 }
 
@@ -701,5 +750,97 @@ mod tests {
         assert!(!is_retryable_rename_error(
             &std::io::Error::from_raw_os_error(2)
         ));
+    }
+
+    async fn queue_settings_write(
+        store: &ConfigStore,
+        operation_name: &'static str,
+        update_mcp: bool,
+        value: u16,
+    ) -> oneshot::Receiver<AppResult<BoxedWriteResult>> {
+        let (response, result) = oneshot::channel();
+        store
+            .writer
+            .send(WriterCommand::Write(WriteCommand {
+                operation_name,
+                operation: Box::new(move |current| {
+                    let mut next = current.clone();
+                    if update_mcp {
+                        next.settings.mcp_port = value;
+                    } else {
+                        next.settings.web_port = value;
+                    }
+                    Ok(WriteOutcome {
+                        next,
+                        file: StoreFile::Settings,
+                        result: Box::new(()),
+                    })
+                }),
+                response,
+            }))
+            .await
+            .unwrap();
+        result
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn shutdown_drains_accepted_writes_with_arc_clones() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::TempDir::new().unwrap();
+        let paths = AppPaths::new(root.path());
+        let store = ConfigStore::init(paths.clone()).await.unwrap();
+        let destination_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&paths.settings_file)
+            .unwrap();
+        let first = queue_settings_write(&store, "queued_mcp", true, 7788).await;
+        let temp = with_suffix(&paths.settings_file, ".tmp");
+        for _ in 0..100 {
+            if temp.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(temp.exists(), "first write never reached persistence");
+        // Awaiting mpsc send proves this command is accepted before shutdown.
+        let second = queue_settings_write(&store, "queued_web", false, 7791).await;
+        let surviving_clone = Arc::clone(&store);
+        let shutdown = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { store.shutdown().await }
+        });
+        // Let shutdown enqueue its control command while the first write is
+        // still blocked; the actor closes the channel when it reaches it.
+        tokio::task::yield_now().await;
+        drop(destination_guard);
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+        shutdown.await.unwrap().unwrap();
+        assert!(store.writer.is_closed());
+
+        let settings = store.get_settings().await;
+        assert_eq!(settings.mcp_port, 7788);
+        assert_eq!(settings.web_port, 7791);
+        let disk: Value = serde_json::from_str(
+            &tokio::fs::read_to_string(&paths.settings_file)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk["mcpPort"], 7788);
+        assert_eq!(disk["webPort"], 7791);
+        let rejected = surviving_clone
+            .set_settings(SettingsPatch {
+                close_to_tray: Some(false),
+                ..SettingsPatch::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(rejected.message.contains("unavailable"));
+        surviving_clone.shutdown().await.unwrap();
     }
 }
