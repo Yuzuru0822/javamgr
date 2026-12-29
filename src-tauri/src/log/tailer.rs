@@ -249,15 +249,27 @@ impl FileTailer {
         }
         self.stopped = true;
         self.stop_requested.store(true, Ordering::Release);
+        let mut failure = None;
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            worker
-                .join()
-                .map_err(|_| io::Error::other("file tailer worker panicked"))?;
+            if worker.join().is_err() {
+                failure = Some(io::Error::other("file tailer worker panicked"));
+            }
         }
-        let tail = self.cursor.lock().expect("tail cursor poisoned").flush();
+        let tail = {
+            let mut cursor = self.cursor.lock().expect("tail cursor poisoned");
+            let mut lines = Vec::new();
+            if self.started {
+                match cursor.check(false) {
+                    Ok(increment) => lines.extend(increment),
+                    Err(error) => failure = Some(error),
+                }
+            }
+            lines.extend(cursor.flush());
+            lines
+        };
         self.dispatch(tail, false);
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 
     fn dispatch(&self, lines: Vec<String>, initial: bool) {

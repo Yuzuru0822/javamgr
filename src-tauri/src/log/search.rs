@@ -107,7 +107,7 @@ pub fn search_log_files(files: &[PathBuf], params: &SearchFileParams) -> io::Res
                     after_remaining = params.context_lines;
                 }
             } else if after_remaining > 0 {
-                record(&mut matches, entry(line_no, &text, None));
+                record(&mut matches, entry(line_no, &text, own_timestamp));
                 after_remaining -= 1;
             }
 

@@ -12,7 +12,8 @@ use std::{
 
 use java_mgr::{
     contracts::{
-        EncodingOverride, LogChunk, LogSource, LogSourceChoice, ReadHistoryParams, SearchParams,
+        EncodingOverride, LogChunk, LogCleanupScope, LogSource, LogSourceChoice, ReadHistoryParams,
+        SearchParams,
     },
     log::{
         manager::{LogConfigProvider, LogManager, LogManagerOptions, ProjectLogConfig},
@@ -331,4 +332,91 @@ fn history_and_search_use_configured_file_and_latest_stdout_run() {
         history(&manager, "p1", LogSourceChoice::Auto),
         ["persist-1", "persist-2"]
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn legacy_alias_of_current_directory_cannot_purge_current_logs() {
+    let temp = TempDir::new("legacy-alias");
+    let current = temp.join("logs");
+    let current_log = current.join("p1/run-current.log");
+    fs::create_dir_all(current_log.parent().unwrap()).unwrap();
+    fs::write(&current_log, "current\n").unwrap();
+    let alias = current.join("..").join("LOGS");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let mut options = options(&current, config, chunks);
+    options.legacy_logs_dir = Some(alias);
+    let manager = LogManager::with_options(options);
+    assert!(manager.cleanup_now(LogCleanupScope::LegacyDefault).is_err());
+    assert_eq!(fs::read_to_string(current_log).unwrap(), "current\n");
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn switch_stdout_to_file_flushes_unterminated_old_line_to_old_writer() {
+    let temp = TempDir::new("switch-old-partial");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config.clone(), chunks));
+    manager.start_run("p1", "run-old-partial").unwrap();
+    manager.ingest_stdout("p1", b"old-partial").unwrap();
+    config.set_project("p1", Some(temp.join("external.log")));
+    manager.switch_route("p1").unwrap();
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["old-partial"]
+    );
+    manager.shutdown().unwrap();
+}
+
+#[test]
+fn switch_file_to_stdout_resets_drained_partial_stdout() {
+    let temp = TempDir::new("switch-reset-feeder");
+    let file = temp.join("app.log");
+    let config = Arc::new(TestConfig::with_project("p1", Some(file)));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config.clone(), chunks));
+    manager.start_run("p1", "run-reset-feeder").unwrap();
+    manager.ingest_stdout("p1", b"old-console-partial").unwrap();
+    config.set_project("p1", None);
+    manager.switch_route("p1").unwrap();
+    manager.ingest_stdout("p1", b"fresh-stdout\n").unwrap();
+    manager.shutdown().unwrap();
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["fresh-stdout"]
+    );
+}
+
+#[test]
+fn ingest_after_shutdown_is_an_error_and_does_not_change_history() {
+    let temp = TempDir::new("ingest-after-shutdown");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config, chunks));
+    manager.start_run("p1", "run-closed").unwrap();
+    manager.ingest_stdout("p1", b"before-shutdown\n").unwrap();
+    manager.shutdown().unwrap();
+    assert!(manager.ingest_stdout("p1", b"late-line\n").is_err());
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["before-shutdown"]
+    );
+}
+
+#[test]
+fn batch_append_failure_is_reported_as_storage_error() {
+    let temp = TempDir::new("append-storage-error");
+    let blocked_root = temp.join("not-a-directory");
+    fs::write(&blocked_root, "file blocks log directory").unwrap();
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(&blocked_root, config, chunks));
+    manager.start_run("p1", "run-write-error").unwrap();
+    manager.ingest_stdout("p1", b"realtime-line\n").unwrap();
+    thread::sleep(Duration::from_millis(150));
+    let info = manager.get_storage_info().unwrap();
+    assert!(info.storage_error.is_some());
+    manager.shutdown().unwrap();
 }

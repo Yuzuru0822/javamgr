@@ -467,6 +467,9 @@ impl RunLogWriter {
             self.inner.recover_pending_rotation()?;
             state.recovered = true;
         }
+        if self.inner.finish_committed_rotation()? {
+            state.size = Some(0);
+        }
         let base = self.inner.base();
         if state.size.is_none() {
             state.size = Some(file_size(&base)?.unwrap_or(0));
@@ -509,6 +512,26 @@ impl RunLogWriterInner {
 
     fn is_closed(&self) -> bool {
         self.state.lock().expect("log writer poisoned").closed
+    }
+
+    /// A committed .1 with no base and only a retiring leftover means the
+    /// previous rotation committed but failed to delete the oldest generation.
+    fn finish_committed_rotation(&self) -> io::Result<bool> {
+        let base = self.base();
+        let retiring = suffix_path(&base, "retiring");
+        if file_size(&base)?.is_some()
+            || file_size(&suffix_path(&base, "rotating"))?.is_some()
+            || file_size(&retiring)?.is_none()
+            || file_size(&rotation_path(&base, 1))?.is_none()
+        {
+            return Ok(false);
+        }
+        let maximum = self.max_rotation()?;
+        if self.has_rotation_gap(maximum)? {
+            return Ok(false);
+        }
+        fs::remove_file(retiring)?;
+        Ok(true)
     }
 
     fn recover_pending_rotation(&self) -> io::Result<()> {
@@ -908,4 +931,53 @@ fn valid_run_id(run_id: &str) -> bool {
                     byte.is_ascii_hexdigit()
                 }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc as StdArc;
+
+    use super::*;
+
+    #[test]
+    fn committed_rotation_with_stale_size_retries_retiring_cleanup_before_append() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "javamgr-committed-rotation-retry-{}-{nonce}",
+            std::process::id()
+        ));
+        let directory = root.join("p-retry");
+        fs::create_dir_all(&directory).unwrap();
+        let base = directory.join("run-retry.log");
+        fs::write(rotation_path(&base, 1), "committed-base\n").unwrap();
+        fs::write(suffix_path(&base, "retiring"), "retired-oldest\n").unwrap();
+        let writer = RunLogWriter {
+            inner: StdArc::new(RunLogWriterInner {
+                directory: directory.clone(),
+                run_id: "run-retry".into(),
+                get_limits: StdArc::new(|| LogStoreLimits {
+                    max_file_bytes: 10,
+                    ..LogStoreLimits::default()
+                }),
+                on_closed: StdArc::new(|_| Ok(())),
+                state: Mutex::new(WriterState {
+                    size: Some(10),
+                    closed: false,
+                    recovered: true,
+                }),
+            }),
+        };
+
+        writer.append(&["next".into()]).unwrap();
+        assert_eq!(fs::read_to_string(&base).unwrap(), "next\n");
+        assert_eq!(
+            fs::read_to_string(rotation_path(&base, 1)).unwrap(),
+            "committed-base\n"
+        );
+        assert!(!suffix_path(&base, "retiring").exists());
+        let _ = fs::remove_dir_all(root);
+    }
 }

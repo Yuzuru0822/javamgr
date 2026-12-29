@@ -91,7 +91,7 @@ struct LogManagerInner {
     legacy_store: Option<LogStore>,
     logs_dir: PathBuf,
     default_logs_dir: PathBuf,
-    storage_error: Option<String>,
+    storage_error: Mutex<Option<String>>,
     tail_poll_interval: Duration,
     batch_flush_interval: Duration,
     batch_flush_lines: usize,
@@ -106,6 +106,18 @@ impl LogManagerInner {
         self.config.project(project_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("项目不存在：{project_id}"))
         })
+    }
+
+    fn storage_available(&self) -> bool {
+        self.storage_error
+            .lock()
+            .expect("storage error poisoned")
+            .is_none()
+    }
+
+    fn report_storage_error(&self, error: &io::Error) {
+        *self.storage_error.lock().expect("storage error poisoned") =
+            Some(format!("日志落盘失败：{error}"));
     }
 
     fn ingest_lines(
@@ -164,6 +176,9 @@ impl LogManagerInner {
         } else {
             Ok(())
         };
+        if let Err(error) = &write_result {
+            self.report_storage_error(error);
+        }
         if let Some(broadcaster) = &self.broadcaster {
             broadcaster(LogChunk {
                 project_id: project_id.to_owned(),
@@ -292,7 +307,7 @@ impl LogManager {
         let limits_config = Arc::clone(&options.config);
         let store = LogStore::new(options.logs_dir.clone(), move || limits_config.log_limits());
         let legacy_store = options.legacy_logs_dir.as_ref().and_then(|directory| {
-            if directory == &options.logs_dir {
+            if same_log_directory(directory, &options.logs_dir) {
                 return None;
             }
             let limits_config = Arc::clone(&options.config);
@@ -309,7 +324,7 @@ impl LogManager {
             legacy_store,
             logs_dir: options.logs_dir,
             default_logs_dir,
-            storage_error: options.storage_error,
+            storage_error: Mutex::new(options.storage_error),
             tail_poll_interval: options.tail_poll_interval,
             batch_flush_interval: options.batch_flush_interval,
             batch_flush_lines: options.batch_flush_lines.max(1),
@@ -351,7 +366,7 @@ impl LogManager {
         } else {
             LogSource::Stdout
         };
-        let writer = if route == LogSource::Stdout && self.inner.storage_error.is_none() {
+        let writer = if route == LogSource::Stdout && self.inner.storage_available() {
             Some(self.inner.store.open_run(project_id, run_id)?)
         } else {
             None
@@ -382,6 +397,12 @@ impl LogManager {
 
     /// Process-integration boundary: accepts arbitrary stdout/stderr byte chunks.
     pub fn ingest_stdout(&self, project_id: &str, bytes: &[u8]) -> io::Result<()> {
+        if self.inner.stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "日志管理器已关闭，拒绝接收 stdout",
+            ));
+        }
         let (lines, route) = {
             let mut states = self.inner.states.lock().expect("log states poisoned");
             let Some(state) = states.get_mut(project_id) else {
@@ -420,6 +441,9 @@ impl LogManager {
         if current_route == LogSource::Stdout && new_route == LogSource::Stdout {
             return Ok(());
         }
+        if current_route == LogSource::Stdout && new_route == LogSource::File {
+            self.inner.flush_stdout(project_id);
+        }
         let tailer = {
             let mut states = self.inner.states.lock().expect("log states poisoned");
             states
@@ -441,9 +465,12 @@ impl LogManager {
             } else {
                 None
             };
+            if current_route == LogSource::File && new_route == LogSource::Stdout {
+                state.stdout_feeder.reset();
+            }
             state.route = new_route;
             if new_route == LogSource::Stdout && state.writer.is_none() {
-                state.writer = if self.inner.storage_error.is_none() {
+                state.writer = if self.inner.storage_available() {
                     Some(self.inner.store.open_run(project_id, &state.run_id)?)
                 } else {
                     None
@@ -539,7 +566,12 @@ impl LogManager {
             active_bytes: stats.active_bytes,
             last_cleanup_at: None,
             errors: stats.errors,
-            storage_error: self.inner.storage_error.clone(),
+            storage_error: self
+                .inner
+                .storage_error
+                .lock()
+                .expect("storage error poisoned")
+                .clone(),
         })
     }
 
@@ -580,6 +612,40 @@ impl Drop for LogManager {
     fn drop(&mut self) {
         let _ = self.shutdown();
     }
+}
+
+fn same_log_directory(left: &Path, right: &Path) -> bool {
+    let left = normalized_absolute(left);
+    let right = normalized_absolute(right);
+    #[cfg(windows)]
+    {
+        left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
+fn normalized_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(component.as_os_str()),
+        }
+    }
+    normalized
 }
 
 fn rotation_candidates(file: &Path) -> Vec<PathBuf> {

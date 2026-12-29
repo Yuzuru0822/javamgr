@@ -176,3 +176,36 @@ fn feeder_decodes_gbk_and_reset_drops_old_partial_line() {
     assert_eq!(reset.push(b"new\n"), ["new"]);
     assert!(reset.flush().is_empty());
 }
+
+#[test]
+fn flush_drains_short_bom_probe_buffers_without_dropping_bytes() {
+    let mut ascii = RunDecoder::default();
+    assert_eq!(ascii.push(b"A"), "");
+    assert_eq!(ascii.flush(), "A");
+    assert!(!ascii.is_locked());
+    assert_eq!(ascii.flush(), "");
+
+    for bytes in [&[0xef][..], &[0xef, 0xbb][..]] {
+        let mut decoder = RunDecoder::default();
+        assert_eq!(decoder.push(bytes), "");
+        assert_eq!(decoder.flush(), "�");
+        assert_eq!(decoder.flush(), "");
+    }
+}
+
+#[test]
+fn forced_decision_keeps_short_gbk_instead_of_trimming_every_high_byte() {
+    let mut decoder = RunDecoder::default();
+    assert_eq!(decoder.push(&[0xb7, 0xfe]), "");
+    assert_eq!(decoder.flush(), "服");
+    assert_eq!(decoder.get_encoding(), Some(LockedEncoding::Gbk));
+}
+
+#[test]
+fn forced_decision_clips_long_utf8_window_at_a_character_boundary() {
+    let text = "中".repeat(1_500);
+    let mut decoder = RunDecoder::default();
+    assert_eq!(decoder.push(text.as_bytes()), text);
+    assert_eq!(decoder.get_encoding(), Some(LockedEncoding::Utf8));
+    assert_eq!(decoder.flush(), "");
+}

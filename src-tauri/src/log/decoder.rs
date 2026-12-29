@@ -108,13 +108,19 @@ impl RunDecoder {
             return String::new();
         }
         self.flushed = true;
+        let mut output = String::new();
+        if self.locked.is_none() && !self.bom_decided {
+            self.bom_decided = true;
+            let data = std::mem::take(&mut self.bom_buf);
+            output.push_str(&self.detect(&data));
+        }
+        if self.locked.is_none() && self.holding && !self.held.is_empty() {
+            output.push_str(&self.force_decide());
+        }
         if self.locked.is_some() {
-            return self.decode_locked(&[], true);
+            output.push_str(&self.decode_locked(&[], true));
         }
-        if self.holding && !self.held.is_empty() {
-            return self.force_decide();
-        }
-        String::new()
+        output
     }
 
     pub fn reset(&mut self) {
@@ -166,7 +172,7 @@ impl RunDecoder {
     fn force_decide(&mut self) -> String {
         let mut window = self.ascii_tail.clone();
         window.extend_from_slice(&self.held);
-        trim_possible_incomplete_tail(&mut window);
+        trim_incomplete_utf8_tail(&mut window);
         clip_window(&mut window);
         let encoding = if std::str::from_utf8(&window).is_ok() {
             LockedEncoding::Utf8
@@ -209,16 +215,56 @@ fn keep_tail(tail: &mut Vec<u8>, chunk: &[u8], max: usize) {
 }
 
 fn clip_window(window: &mut Vec<u8>) {
-    if window.len() > VALIDATE_WINDOW_BYTES {
-        window.drain(..window.len() - VALIDATE_WINDOW_BYTES);
+    if window.len() <= VALIDATE_WINDOW_BYTES {
+        return;
+    }
+    let mut start = window.len() - VALIDATE_WINDOW_BYTES;
+    let mut skipped = 0;
+    while start < window.len() && is_utf8_continuation(window[start]) && skipped < 3 {
+        start += 1;
+        skipped += 1;
+    }
+    window.drain(..start);
+}
+
+fn trim_incomplete_utf8_tail(window: &mut Vec<u8>) {
+    let search_start = window.len().saturating_sub(4);
+    for index in search_start..window.len() {
+        let expected = utf8_sequence_len(window[index]);
+        let remaining = window.len() - index;
+        if expected < 2 || remaining >= expected {
+            continue;
+        }
+        let continuation = &window[index + 1..];
+        if continuation.iter().all(|byte| is_utf8_continuation(*byte))
+            && valid_utf8_prefix(window[index], continuation.first().copied())
+        {
+            window.truncate(index);
+            return;
+        }
     }
 }
 
-fn trim_possible_incomplete_tail(window: &mut Vec<u8>) {
-    let mut stripped = 0;
-    while stripped < 3 && window.last().is_some_and(|byte| *byte >= 0x80) {
-        window.pop();
-        stripped += 1;
+fn utf8_sequence_len(first: u8) -> usize {
+    match first {
+        0xc2..=0xdf => 2,
+        0xe0..=0xef => 3,
+        0xf0..=0xf4 => 4,
+        _ => 0,
+    }
+}
+
+fn is_utf8_continuation(byte: u8) -> bool {
+    matches!(byte, 0x80..=0xbf)
+}
+
+fn valid_utf8_prefix(first: u8, second: Option<u8>) -> bool {
+    match (first, second) {
+        (0xe0, Some(second)) => matches!(second, 0xa0..=0xbf),
+        (0xed, Some(second)) => matches!(second, 0x80..=0x9f),
+        (0xf0, Some(second)) => matches!(second, 0x90..=0xbf),
+        (0xf4, Some(second)) => matches!(second, 0x80..=0x8f),
+        _ => true,
     }
 }
 

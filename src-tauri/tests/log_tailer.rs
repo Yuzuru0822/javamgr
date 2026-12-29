@@ -191,3 +191,33 @@ fn real_tailer_routes_initial_lines_separately_and_polls_new_lines() {
     assert_eq!(*follow.lock().unwrap(), ["fresh-run-line", "last-partial"]);
     assert_eq!(*initial.lock().unwrap(), ["hist-1", "hist-2"]);
 }
+
+#[test]
+fn stop_reads_final_increment_before_flushing_partial_line() {
+    let temp = TempDir::new("stop-final-read");
+    let file = temp.join("app.log");
+    fs::write(&file, "seed\n").unwrap();
+    let initial = Arc::new(Mutex::new(Vec::new()));
+    let follow = Arc::new(Mutex::new(Vec::new()));
+    let initial_sink = Arc::clone(&initial);
+    let follow_sink = Arc::clone(&follow);
+    let mut tailer = FileTailer::new(FileTailerOptions {
+        file_path: file.clone(),
+        initial_lines: 200,
+        poll_interval: Duration::from_secs(60),
+        encoding_override: EncodingOverride::Auto,
+        on_lines: Arc::new(move |lines| follow_sink.lock().unwrap().extend(lines)),
+        on_initial_lines: Some(Arc::new(move |lines| {
+            initial_sink.lock().unwrap().extend(lines)
+        })),
+        on_error: None,
+    });
+    tailer.start().unwrap();
+    assert_eq!(*initial.lock().unwrap(), ["seed"]);
+    append(&file, b"complete-before-stop\npartial-before-stop");
+    tailer.stop().unwrap();
+    assert_eq!(
+        *follow.lock().unwrap(),
+        ["complete-before-stop", "partial-before-stop"]
+    );
+}

@@ -293,3 +293,46 @@ fn invalid_time_window_is_an_explicit_error() {
     );
     assert!(result.is_err());
 }
+
+#[test]
+fn after_context_lines_keep_their_own_timestamps() {
+    let temp = TempDir::new();
+    let file = temp.write(
+        "after-context-time.log",
+        &strings(&[
+            "2026-11-09 10:00:01.000 [INFO] before",
+            "2026-11-09 10:00:02.000 [ERROR] TARGET",
+            "2026-11-09 10:00:03.250 [WARN] after",
+        ]),
+    );
+    let result = search_log_files(
+        &[file],
+        &SearchFileParams {
+            keyword: Some("TARGET".into()),
+            context_lines: 1,
+            ..SearchFileParams::default()
+        },
+    )
+    .unwrap();
+    let after = result
+        .matches
+        .iter()
+        .find(|entry| entry.line_no == 3)
+        .unwrap();
+    let own_timestamp = java_mgr::log::format::parse_timestamp(&after.text).unwrap();
+    assert_eq!(
+        after.timestamp,
+        Some(java_mgr::log::format::timestamp_to_iso(own_timestamp))
+    );
+}
+
+#[test]
+fn whitespace_keyword_is_a_defined_match_all_condition_but_empty_params_return_empty() {
+    let temp = TempDir::new();
+    let file = temp.write("blank-keyword.log", &strings(&["INFO alpha", "ERROR beta"]));
+    let result = search_log_files(std::slice::from_ref(&file), &keyword("   ")).unwrap();
+    assert_eq!(texts(&result), ["INFO alpha", "ERROR beta"]);
+    assert!(!result.truncated);
+    let empty = search_log_files(&[file], &SearchFileParams::default()).unwrap();
+    assert!(empty.matches.is_empty());
+}
