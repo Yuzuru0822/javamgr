@@ -10,10 +10,12 @@ describe('Task 8 桌面构建配置审查回归', () => {
     expect(config.envPrefix).not.toContain('TAURI_')
   })
 
-  it('生成签名更新产物，Windows quiet 更新且保留 NSIS currentUser 与公钥占位', () => {
+  it('生成签名更新产物，Windows quiet 更新且配置真实 minisign 公钥', () => {
     expect(tauriConfig.bundle.createUpdaterArtifacts).toBe(true)
     expect(tauriConfig.plugins.updater.windows.installMode).toBe('quiet')
     expect(tauriConfig.bundle.windows.nsis.installMode).toBe('currentUser')
-    expect(tauriConfig.plugins.updater.pubkey).toBe('REPLACE_WITH_MINISIGN_PUBLIC_KEY')
+    const pubkey = tauriConfig.plugins.updater.pubkey
+    expect(pubkey).not.toBe('REPLACE_WITH_MINISIGN_PUBLIC_KEY')
+    expect(Buffer.from(pubkey, 'base64').toString('utf8')).toContain('minisign public key')
   })
 })

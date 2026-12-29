@@ -17,12 +17,12 @@
     "tauri": "tauri"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.0.0",
-    "@tauri-apps/api": "^2.0.0",
-    "iconv-lite": "^0.6.3",
-    "zod": "^3.25.0"
+    "@tauri-apps/api": "^2.0.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "iconv-lite": "^0.6.3",
+    "zod": "^3.25.0",
     "@tauri-apps/cli": "^2.0.0",
     "@types/node": "^22.5.0",
     "@vitejs/plugin-vue": "^5.1.0",

@@ -6,7 +6,7 @@
 
 **Architecture:** A Rust library owns configuration, process, logs, scanners, build and shared application state. A channel dispatcher serves Tauri and Axum Web requests; the same `Arc<AppState>` serves MCP. Tauri is only the desktop adapter.
 
-**Tech Stack:** Rust 1.93, Tokio, Serde, Tauri 2, Axum, Reqwest, encoding_rs, notify, uuid, chrono, Vue 3, TypeScript, Vite, Vitest.
+**Tech Stack:** Rust 1.97, Tokio, Serde, Tauri 2, Axum, Reqwest, encoding_rs, uuid, chrono, Vue 3, TypeScript, Vite, Vitest.
 
 ## Global Constraints
 

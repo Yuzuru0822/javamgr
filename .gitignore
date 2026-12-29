@@ -16,6 +16,7 @@ scripts/fixtures/build*/
 /src-tauri/target/
 /src-tauri/gen/
 /.cargo-home/
+/.rustup-home/
 /.npm-cache/
 /.tmp/
 /.electron-cache/
