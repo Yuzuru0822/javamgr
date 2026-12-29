@@ -127,7 +127,7 @@ fn flush_forces_unterminated_detection_and_is_idempotent() {
 }
 
 #[test]
-fn overrides_skip_detection_and_reset_restores_auto_detection() {
+fn overrides_skip_detection_and_reset_preserves_override() {
     let mut gbk = RunDecoder::new(EncodingOverride::Gbk);
     assert_eq!(gbk.get_encoding(), Some(LockedEncoding::Gbk));
     assert_eq!(gbk.push(SERVICE_GBK), "服务运行正常\n");
@@ -138,9 +138,9 @@ fn overrides_skip_detection_and_reset_restores_auto_detection() {
     assert!(!decoded.contains("服务运行正常"));
 
     gbk.reset();
-    assert_eq!(gbk.get_encoding(), None);
+    assert_eq!(gbk.get_encoding(), Some(LockedEncoding::Gbk));
     assert_eq!(gbk.push(BANNER), BANNER_TEXT);
-    assert!(!gbk.is_locked());
+    assert!(gbk.is_locked());
 }
 
 #[test]
@@ -208,4 +208,17 @@ fn forced_decision_clips_long_utf8_window_at_a_character_boundary() {
     assert_eq!(decoder.push(text.as_bytes()), text);
     assert_eq!(decoder.get_encoding(), Some(LockedEncoding::Utf8));
     assert_eq!(decoder.flush(), "");
+}
+
+#[test]
+fn feeder_flush_splits_decoder_tail_into_complete_lines_before_residual() {
+    let mut newline = DecodedLineFeeder::default();
+    assert!(newline.push(b"\n").is_empty());
+    assert_eq!(newline.flush(), [""]);
+    assert!(newline.flush().is_empty());
+
+    let mut short_bom_probe = DecodedLineFeeder::default();
+    assert!(short_bom_probe.push(b"A").is_empty());
+    assert_eq!(short_bom_probe.flush(), ["A"]);
+    assert!(short_bom_probe.flush().is_empty());
 }

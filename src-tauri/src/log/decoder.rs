@@ -24,6 +24,7 @@ impl LockedEncoding {
 
 /// Incremental per-run decoder. ASCII is emitted before an encoding is locked.
 pub struct RunDecoder {
+    encoding_override: EncodingOverride,
     locked: Option<LockedEncoding>,
     stream: Option<Decoder>,
     bom_buf: Vec<u8>,
@@ -43,6 +44,7 @@ impl Default for RunDecoder {
 impl RunDecoder {
     pub fn new(override_: EncodingOverride) -> Self {
         let mut decoder = Self {
+            encoding_override: override_,
             locked: None,
             stream: None,
             bom_buf: Vec::new(),
@@ -124,7 +126,7 @@ impl RunDecoder {
     }
 
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::new(self.encoding_override);
     }
 
     fn detect(&mut self, chunk: &[u8]) -> String {
@@ -304,16 +306,16 @@ impl DecodedLineFeeder {
         }
         self.ended = true;
         self.pending_text.push_str(&self.decoder.flush());
+        let mut lines = self.emit_complete();
         if self.pending_text.is_empty() {
-            return Vec::new();
+            return lines;
         }
         let line = strip_cr(&self.pending_text).to_owned();
         self.pending_text.clear();
-        if line.is_empty() {
-            Vec::new()
-        } else {
-            vec![line]
+        if !line.is_empty() {
+            lines.push(line);
         }
+        lines
     }
 
     pub fn reset(&mut self) {

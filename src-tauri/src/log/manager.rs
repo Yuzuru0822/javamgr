@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -98,6 +98,7 @@ struct LogManagerInner {
     broadcaster: Option<LogBroadcaster>,
     mark_running: Option<MarkRunning>,
     states: Mutex<HashMap<String, ProjectState>>,
+    project_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     stopping: AtomicBool,
 }
 
@@ -106,6 +107,15 @@ impl LogManagerInner {
         self.config.project(project_id).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("项目不存在：{project_id}"))
         })
+    }
+
+    fn project_gate(&self, project_id: &str) -> Arc<Mutex<()>> {
+        let mut gates = self.project_gates.lock().expect("project gates poisoned");
+        Arc::clone(
+            gates
+                .entry(project_id.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
     }
 
     fn storage_available(&self) -> bool {
@@ -331,6 +341,7 @@ impl LogManager {
             broadcaster: options.broadcaster,
             mark_running: options.mark_running,
             states: Mutex::new(HashMap::new()),
+            project_gates: Mutex::new(HashMap::new()),
             stopping: AtomicBool::new(false),
         });
         let weak: Weak<LogManagerInner> = Arc::downgrade(&inner);
@@ -353,6 +364,8 @@ impl LogManager {
 
     /// Process-integration boundary: starts routing for one run without Task 2 types.
     pub fn start_run(&self, project_id: &str, run_id: &str) -> io::Result<()> {
+        let gate = self.inner.project_gate(project_id);
+        let _operation = gate.lock().expect("project gate poisoned");
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -397,6 +410,8 @@ impl LogManager {
 
     /// Process-integration boundary: accepts arbitrary stdout/stderr byte chunks.
     pub fn ingest_stdout(&self, project_id: &str, bytes: &[u8]) -> io::Result<()> {
+        let gate = self.inner.project_gate(project_id);
+        let _operation = gate.lock().expect("project gate poisoned");
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -418,10 +433,14 @@ impl LogManager {
     }
 
     pub fn finish_stdout(&self, project_id: &str) {
+        let gate = self.inner.project_gate(project_id);
+        let _operation = gate.lock().expect("project gate poisoned");
         self.inner.flush_stdout(project_id);
     }
 
     pub fn switch_route(&self, project_id: &str) -> io::Result<()> {
+        let gate = self.inner.project_gate(project_id);
+        let _operation = gate.lock().expect("project gate poisoned");
         let project = match self.inner.project(project_id) {
             Ok(project) => project,
             Err(_) => return self.inner.teardown(project_id),
@@ -600,6 +619,8 @@ impl LogManager {
             .collect();
         let mut failure = None;
         for project in projects {
+            let gate = self.inner.project_gate(&project);
+            let _operation = gate.lock().expect("project gate poisoned");
             if let Err(error) = self.inner.teardown(&project) {
                 failure = Some(error);
             }
@@ -615,8 +636,8 @@ impl Drop for LogManager {
 }
 
 fn same_log_directory(left: &Path, right: &Path) -> bool {
-    let left = normalized_absolute(left);
-    let right = normalized_absolute(right);
+    let left = fs::canonicalize(left).unwrap_or_else(|_| normalized_absolute(left));
+    let right = fs::canonicalize(right).unwrap_or_else(|_| normalized_absolute(right));
     #[cfg(windows)]
     {
         left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()

@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, RwLock,
+        mpsc, Arc, Mutex, RwLock,
     },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -77,6 +77,15 @@ impl TestConfig {
                 encoding_override: EncodingOverride::Auto,
             },
         );
+    }
+
+    fn set_encoding_override(&self, id: &str, encoding_override: EncodingOverride) {
+        self.projects
+            .write()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .encoding_override = encoding_override;
     }
 }
 
@@ -419,4 +428,126 @@ fn batch_append_failure_is_reported_as_storage_error() {
     let info = manager.get_storage_info().unwrap();
     assert!(info.storage_error.is_some());
     manager.shutdown().unwrap();
+}
+
+#[test]
+fn legacy_physical_alias_of_current_directory_cannot_purge_current_logs() {
+    let temp = TempDir::new("legacy-physical-alias");
+    let current = temp.join("current-logs");
+    let current_log = current.join("p1/run-current.log");
+    fs::create_dir_all(current_log.parent().unwrap()).unwrap();
+    fs::write(&current_log, "current\n").unwrap();
+    let alias = temp.join("physical-alias");
+    if let Err(error) = make_directory_link(&current, &alias) {
+        eprintln!(
+            "SKIP legacy_physical_alias_of_current_directory_cannot_purge_current_logs: {}",
+            error
+        );
+        return;
+    }
+
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let mut options = options(&current, config, chunks);
+    options.legacy_logs_dir = Some(alias);
+    let manager = LogManager::with_options(options);
+    assert!(manager.cleanup_now(LogCleanupScope::LegacyDefault).is_err());
+    assert_eq!(fs::read_to_string(current_log).unwrap(), "current\n");
+    manager.shutdown().unwrap();
+}
+
+#[cfg(windows)]
+fn make_directory_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    let junction = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .status();
+    if junction.is_ok_and(|status| status.success()) {
+        return Ok(());
+    }
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(unix)]
+fn make_directory_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[test]
+fn shutdown_and_ingest_stdout_are_linearized_per_project() {
+    let temp = TempDir::new("shutdown-ingest-linearization");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let release_for_broadcast = Arc::clone(&release_rx);
+    let mut options = options(temp.path(), config, chunks);
+    options.batch_flush_lines = 1;
+    options.broadcaster = Some(Arc::new(move |_| {
+        entered_tx.send(()).unwrap();
+        let _ = release_for_broadcast.lock().unwrap().recv();
+    }));
+    let manager = Arc::new(LogManager::with_options(options));
+    manager.start_run("p1", "run-linearized").unwrap();
+
+    let first_manager = Arc::clone(&manager);
+    let first = thread::spawn(move || first_manager.ingest_stdout("p1", b"first-line\n"));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let shutdown_manager = Arc::clone(&manager);
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    let shutdown = thread::spawn(move || {
+        let result = shutdown_manager.shutdown();
+        shutdown_tx.send(result).unwrap();
+    });
+    let late_manager = Arc::clone(&manager);
+    let late = thread::spawn(move || late_manager.ingest_stdout("p1", b"late-line\n"));
+
+    let early_shutdown = shutdown_rx.recv_timeout(Duration::from_millis(100)).ok();
+    let shutdown_finished_early = early_shutdown.is_some();
+    release_tx.send(()).unwrap();
+    let first_result = first.join().unwrap();
+    let late_result = late.join().unwrap();
+    let shutdown_result = match early_shutdown {
+        Some(result) => result,
+        None => shutdown_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+    };
+    shutdown.join().unwrap();
+
+    assert!(
+        !shutdown_finished_early,
+        "shutdown returned during blocked ingest"
+    );
+    first_result.unwrap();
+    shutdown_result.unwrap();
+    assert_eq!(
+        late_result.unwrap_err().kind(),
+        std::io::ErrorKind::BrokenPipe
+    );
+    assert_eq!(
+        history(&manager, "p1", LogSourceChoice::Stdout),
+        ["first-line"]
+    );
+}
+
+#[test]
+fn switch_file_to_stdout_preserves_gbk_override_when_resetting_feeder() {
+    let temp = TempDir::new("switch-gbk-override");
+    let file = temp.join("app.log");
+    let config = Arc::new(TestConfig::with_project("p1", Some(file)));
+    config.set_encoding_override("p1", EncodingOverride::Gbk);
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let manager = LogManager::with_options(options(temp.path(), config.clone(), chunks));
+    manager.start_run("p1", "run-gbk-override").unwrap();
+    manager.ingest_stdout("p1", b"old-console-partial").unwrap();
+    config.set_project("p1", None);
+    config.set_encoding_override("p1", EncodingOverride::Gbk);
+    manager.switch_route("p1").unwrap();
+    // C2 B3 is valid UTF-8 (³) and valid GBK (鲁), so auto-detection
+    // distinguishes a preserved override from an accidental reset to auto.
+    manager.ingest_stdout("p1", &[0xc2, 0xb3, b'\n']).unwrap();
+    manager.shutdown().unwrap();
+    assert_eq!(history(&manager, "p1", LogSourceChoice::Stdout), ["鲁"]);
 }
