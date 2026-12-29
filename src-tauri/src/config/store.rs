@@ -1,4 +1,6 @@
+use std::any::Any;
 use std::ffi::OsString;
+use std::fmt;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -6,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use super::AppPaths;
@@ -86,11 +88,40 @@ struct State {
     settings: Settings,
 }
 
-/// Async, clone-returning facade over the four atomically persisted JSON stores.
-#[derive(Debug)]
+#[derive(Clone, Copy)]
+enum StoreFile {
+    Projects,
+    Jdks,
+    Mavens,
+    Settings,
+}
+
+type BoxedWriteResult = Box<dyn Any + Send>;
+type WriteOperation = Box<dyn FnOnce(&State) -> AppResult<WriteOutcome> + Send + 'static>;
+
+struct WriteOutcome {
+    next: State,
+    file: StoreFile,
+    result: BoxedWriteResult,
+}
+
+struct WriteCommand {
+    operation: WriteOperation,
+    response: oneshot::Sender<AppResult<BoxedWriteResult>>,
+}
+
+/// A single writer actor serializes mutations; reads clone a committed watch snapshot.
 pub struct ConfigStore {
-    paths: AppPaths,
-    state: RwLock<State>,
+    writer: mpsc::Sender<WriteCommand>,
+    snapshot: watch::Receiver<Arc<State>>,
+}
+
+impl fmt::Debug for ConfigStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConfigStore")
+            .finish_non_exhaustive()
+    }
 }
 
 impl ConfigStore {
@@ -99,29 +130,59 @@ impl ConfigStore {
         let jdks = load_list(&paths.jdks_file).await?;
         let mavens = load_list(&paths.mavens_file).await?;
         let settings = load_settings(&paths.settings_file).await?;
-        Ok(Arc::new(Self {
-            paths,
-            state: RwLock::new(State {
-                projects,
-                jdks,
-                mavens,
-                settings,
-            }),
-        }))
+        let initial = Arc::new(State {
+            projects,
+            jdks,
+            mavens,
+            settings,
+        });
+        let (writer, commands) = mpsc::channel(32);
+        let (snapshot_writer, snapshot) = watch::channel(Arc::clone(&initial));
+        tokio::spawn(run_writer(paths, commands, snapshot_writer, initial));
+        Ok(Arc::new(Self { writer, snapshot }))
+    }
+
+    async fn write<T, F>(&self, operation: F) -> AppResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&State) -> AppResult<(State, StoreFile, T)> + Send + 'static,
+    {
+        let (response, result) = oneshot::channel();
+        self.writer
+            .send(WriteCommand {
+                operation: Box::new(move |current| {
+                    let (next, file, value) = operation(current)?;
+                    Ok(WriteOutcome {
+                        next,
+                        file,
+                        result: Box::new(value),
+                    })
+                }),
+                response,
+            })
+            .await
+            .map_err(|_| internal("config writer is unavailable"))?;
+        let result = result
+            .await
+            .map_err(|_| internal("config writer stopped"))??;
+        result
+            .downcast::<T>()
+            .map(|value| *value)
+            .map_err(|_| internal("config writer returned an unexpected result type"))
     }
 
     pub async fn list_projects(&self) -> Vec<Project> {
-        self.state.read().await.projects.clone()
+        self.snapshot.borrow().projects.clone()
     }
 
     pub async fn create_project(&self, input: ProjectInput) -> AppResult<Project> {
         let project = project_from_input(Uuid::new_v4().to_string(), input);
-        let mut state = self.state.write().await;
-        let mut next = state.projects.clone();
-        next.push(project.clone());
-        persist(&self.paths.projects_file, &next).await?;
-        state.projects = next;
-        Ok(project)
+        self.write(move |current| {
+            let mut next = current.clone();
+            next.projects.push(project.clone());
+            Ok((next, StoreFile::Projects, project))
+        })
+        .await
     }
 
     pub async fn update_project(&self, input: ProjectInput) -> AppResult<Project> {
@@ -131,32 +192,33 @@ impl ConfigStore {
             details: None,
         })?;
         let updated = project_from_input(id.clone(), input);
-        let mut state = self.state.write().await;
-        let Some(index) = state.projects.iter().position(|project| project.id == id) else {
-            return Err(not_found(format!("项目不存在：{id}")));
-        };
-        let mut next = state.projects.clone();
-        next[index] = updated.clone();
-        persist(&self.paths.projects_file, &next).await?;
-        state.projects = next;
-        Ok(updated)
+        self.write(move |current| {
+            let Some(index) = current.projects.iter().position(|project| project.id == id) else {
+                return Err(not_found(format!("项目不存在：{id}")));
+            };
+            let mut next = current.clone();
+            next.projects[index] = updated.clone();
+            Ok((next, StoreFile::Projects, updated))
+        })
+        .await
     }
 
     pub async fn delete_project(&self, id: &str) -> AppResult<Project> {
-        let mut state = self.state.write().await;
-        let Some(index) = state.projects.iter().position(|project| project.id == id) else {
-            return Err(not_found(format!("项目不存在：{id}")));
-        };
-        let removed = state.projects[index].clone();
-        let mut next = state.projects.clone();
-        next.remove(index);
-        persist(&self.paths.projects_file, &next).await?;
-        state.projects = next;
-        Ok(removed)
+        let id = id.to_owned();
+        self.write(move |current| {
+            let Some(index) = current.projects.iter().position(|project| project.id == id) else {
+                return Err(not_found(format!("项目不存在：{id}")));
+            };
+            let removed = current.projects[index].clone();
+            let mut next = current.clone();
+            next.projects.remove(index);
+            Ok((next, StoreFile::Projects, removed))
+        })
+        .await
     }
 
     pub async fn list_jdks(&self) -> Vec<Jdk> {
-        self.state.read().await.jdks.clone()
+        self.snapshot.borrow().jdks.clone()
     }
 
     pub async fn add_jdk(&self, input: JdkInput) -> AppResult<Jdk> {
@@ -168,66 +230,69 @@ impl ConfigStore {
             vendor: input.vendor,
             source: input.source,
         };
-        let mut state = self.state.write().await;
-        let mut next = state.jdks.clone();
-        next.push(jdk.clone());
-        persist(&self.paths.jdks_file, &next).await?;
-        state.jdks = next;
-        Ok(jdk)
+        self.write(move |current| {
+            let mut next = current.clone();
+            next.jdks.push(jdk.clone());
+            Ok((next, StoreFile::Jdks, jdk))
+        })
+        .await
     }
 
     pub async fn update_jdk(&self, jdk: Jdk) -> AppResult<Jdk> {
-        let mut state = self.state.write().await;
-        let Some(index) = state.jdks.iter().position(|item| item.id == jdk.id) else {
-            return Err(not_found(format!("JDK 不存在：{}", jdk.id)));
-        };
-        let mut next = state.jdks.clone();
-        next[index] = jdk.clone();
-        persist(&self.paths.jdks_file, &next).await?;
-        state.jdks = next;
-        Ok(jdk)
+        self.write(move |current| {
+            let Some(index) = current.jdks.iter().position(|item| item.id == jdk.id) else {
+                return Err(not_found(format!("JDK 不存在：{}", jdk.id)));
+            };
+            let mut next = current.clone();
+            next.jdks[index] = jdk.clone();
+            Ok((next, StoreFile::Jdks, jdk))
+        })
+        .await
     }
 
     pub async fn replace_jdks(&self, jdks: Vec<Jdk>) -> AppResult<Vec<Jdk>> {
-        let mut state = self.state.write().await;
-        persist(&self.paths.jdks_file, &jdks).await?;
-        state.jdks = jdks.clone();
-        Ok(jdks)
+        self.write(move |current| {
+            let mut next = current.clone();
+            next.jdks = jdks.clone();
+            Ok((next, StoreFile::Jdks, jdks))
+        })
+        .await
     }
 
     pub async fn remove_jdk(&self, id: &str) -> AppResult<Jdk> {
-        let mut state = self.state.write().await;
-        let Some(index) = state.jdks.iter().position(|jdk| jdk.id == id) else {
-            return Err(not_found(format!("JDK 不存在：{id}")));
-        };
-        let target = state.jdks[index].clone();
-        let referrers: Vec<&str> = state
-            .projects
-            .iter()
-            .filter(|project| project.jdk_id == id)
-            .map(|project| project.name.as_str())
-            .collect();
-        if !referrers.is_empty() {
-            return Err(AppError {
-                code: IpcErrorCode::Conflict,
-                message: format!(
-                    "JDK「{}」正被 {} 个项目引用：{}；请先删除这些项目或改绑其他 JDK",
-                    target.name,
-                    referrers.len(),
-                    referrers.join("、")
-                ),
-                details: None,
-            });
-        }
-        let mut next = state.jdks.clone();
-        next.remove(index);
-        persist(&self.paths.jdks_file, &next).await?;
-        state.jdks = next;
-        Ok(target)
+        let id = id.to_owned();
+        self.write(move |current| {
+            let Some(index) = current.jdks.iter().position(|jdk| jdk.id == id) else {
+                return Err(not_found(format!("JDK 不存在：{id}")));
+            };
+            let target = current.jdks[index].clone();
+            let referrers: Vec<&str> = current
+                .projects
+                .iter()
+                .filter(|project| project.jdk_id == id)
+                .map(|project| project.name.as_str())
+                .collect();
+            if !referrers.is_empty() {
+                return Err(AppError {
+                    code: IpcErrorCode::Conflict,
+                    message: format!(
+                        "JDK「{}」正被 {} 个项目引用：{}；请先删除这些项目或改绑其他 JDK",
+                        target.name,
+                        referrers.len(),
+                        referrers.join("、")
+                    ),
+                    details: None,
+                });
+            }
+            let mut next = current.clone();
+            next.jdks.remove(index);
+            Ok((next, StoreFile::Jdks, target))
+        })
+        .await
     }
 
     pub async fn list_mavens(&self) -> Vec<Maven> {
-        self.state.read().await.mavens.clone()
+        self.snapshot.borrow().mavens.clone()
     }
 
     pub async fn add_maven(&self, input: MavenInput) -> AppResult<Maven> {
@@ -240,100 +305,141 @@ impl ConfigStore {
             local_repo_path: input.local_repo_path,
             source: input.source,
         };
-        let mut state = self.state.write().await;
-        let mut next = state.mavens.clone();
-        next.push(maven.clone());
-        persist(&self.paths.mavens_file, &next).await?;
-        state.mavens = next;
-        Ok(maven)
+        self.write(move |current| {
+            let mut next = current.clone();
+            next.mavens.push(maven.clone());
+            Ok((next, StoreFile::Mavens, maven))
+        })
+        .await
     }
 
     pub async fn update_maven(&self, maven: Maven) -> AppResult<Maven> {
-        let mut state = self.state.write().await;
-        let Some(index) = state.mavens.iter().position(|item| item.id == maven.id) else {
-            return Err(not_found(format!("Maven 不存在：{}", maven.id)));
-        };
-        let mut next = state.mavens.clone();
-        next[index] = maven.clone();
-        persist(&self.paths.mavens_file, &next).await?;
-        state.mavens = next;
-        Ok(maven)
+        self.write(move |current| {
+            let Some(index) = current.mavens.iter().position(|item| item.id == maven.id) else {
+                return Err(not_found(format!("Maven 不存在：{}", maven.id)));
+            };
+            let mut next = current.clone();
+            next.mavens[index] = maven.clone();
+            Ok((next, StoreFile::Mavens, maven))
+        })
+        .await
     }
 
     pub async fn replace_mavens(&self, mavens: Vec<Maven>) -> AppResult<Vec<Maven>> {
-        let mut state = self.state.write().await;
-        persist(&self.paths.mavens_file, &mavens).await?;
-        state.mavens = mavens.clone();
-        Ok(mavens)
+        self.write(move |current| {
+            let mut next = current.clone();
+            next.mavens = mavens.clone();
+            Ok((next, StoreFile::Mavens, mavens))
+        })
+        .await
     }
 
     pub async fn remove_maven(&self, id: &str) -> AppResult<Maven> {
-        let mut state = self.state.write().await;
-        let Some(index) = state.mavens.iter().position(|maven| maven.id == id) else {
-            return Err(not_found(format!("Maven 不存在：{id}")));
-        };
-        let target = state.mavens[index].clone();
-        let referrers: Vec<&str> = state
-            .projects
-            .iter()
-            .filter(|project| project.maven_id.as_deref() == Some(id))
-            .map(|project| project.name.as_str())
-            .collect();
-        if !referrers.is_empty() {
-            return Err(AppError {
-                code: IpcErrorCode::Conflict,
-                message: format!(
-                    "Maven「{}」正被 {} 个项目引用：{}；请先在这些项目的构建配置中改绑或清除 Maven",
-                    target.name,
-                    referrers.len(),
-                    referrers.join("、")
-                ),
-                details: None,
-            });
-        }
-        let mut next = state.mavens.clone();
-        next.remove(index);
-        persist(&self.paths.mavens_file, &next).await?;
-        state.mavens = next;
-        Ok(target)
+        let id = id.to_owned();
+        self.write(move |current| {
+            let Some(index) = current.mavens.iter().position(|maven| maven.id == id) else {
+                return Err(not_found(format!("Maven 不存在：{id}")));
+            };
+            let target = current.mavens[index].clone();
+            let referrers: Vec<&str> = current
+                .projects
+                .iter()
+                .filter(|project| project.maven_id.as_deref() == Some(id.as_str()))
+                .map(|project| project.name.as_str())
+                .collect();
+            if !referrers.is_empty() {
+                return Err(AppError {
+                    code: IpcErrorCode::Conflict,
+                    message: format!(
+                        "Maven「{}」正被 {} 个项目引用：{}；请先在这些项目的构建配置中改绑或清除 Maven",
+                        target.name,
+                        referrers.len(),
+                        referrers.join("、")
+                    ),
+                    details: None,
+                });
+            }
+            let mut next = current.clone();
+            next.mavens.remove(index);
+            Ok((next, StoreFile::Mavens, target))
+        })
+        .await
     }
 
     pub async fn get_settings(&self) -> Settings {
-        self.state.read().await.settings.clone()
+        self.snapshot.borrow().settings.clone()
     }
 
     pub async fn set_settings(&self, patch: SettingsPatch) -> AppResult<Settings> {
-        let mut state = self.state.write().await;
-        let mut next = state.settings.clone();
-        macro_rules! apply_patch {
-            ($($field:ident),+ $(,)?) => {
-                $(if let Some(value) = patch.$field {
-                    next.$field = value;
-                })+
-            };
-        }
-        apply_patch!(
-            mcp_enabled,
-            mcp_port,
-            exit_policy,
-            startup_grace_seconds,
-            poll_interval_seconds,
-            tail_initial_lines,
-            log_max_file_mb,
-            log_max_rotations,
-            log_runs_to_keep,
-            log_retention_days,
-            log_max_total_mb,
-            stdout_log_dir,
-            scan_roots,
-            close_to_tray,
-            web_enabled,
-            web_port,
-        );
-        sanitize_log_ranges(&mut next);
-        persist(&self.paths.settings_file, &next).await?;
-        state.settings = next.clone();
-        Ok(next)
+        self.write(move |current| {
+            let mut settings = current.settings.clone();
+            macro_rules! apply_patch {
+                ($($field:ident),+ $(,)?) => {
+                    $(if let Some(value) = patch.$field {
+                        settings.$field = value;
+                    })+
+                };
+            }
+            apply_patch!(
+                mcp_enabled,
+                mcp_port,
+                exit_policy,
+                startup_grace_seconds,
+                poll_interval_seconds,
+                tail_initial_lines,
+                log_max_file_mb,
+                log_max_rotations,
+                log_runs_to_keep,
+                log_retention_days,
+                log_max_total_mb,
+                stdout_log_dir,
+                scan_roots,
+                close_to_tray,
+                web_enabled,
+                web_port,
+            );
+            sanitize_log_ranges(&mut settings);
+            let mut next = current.clone();
+            next.settings = settings.clone();
+            Ok((next, StoreFile::Settings, settings))
+        })
+        .await
+    }
+}
+
+async fn run_writer(
+    paths: AppPaths,
+    mut commands: mpsc::Receiver<WriteCommand>,
+    snapshot: watch::Sender<Arc<State>>,
+    mut current: Arc<State>,
+) {
+    while let Some(command) = commands.recv().await {
+        let WriteCommand {
+            operation,
+            response,
+        } = command;
+        let outcome = operation(current.as_ref());
+        let result = match outcome {
+            Ok(WriteOutcome { next, file, result }) => {
+                let persisted = match file {
+                    StoreFile::Projects => persist(&paths.projects_file, &next.projects).await,
+                    StoreFile::Jdks => persist(&paths.jdks_file, &next.jdks).await,
+                    StoreFile::Mavens => persist(&paths.mavens_file, &next.mavens).await,
+                    StoreFile::Settings => persist(&paths.settings_file, &next.settings).await,
+                };
+                match persisted {
+                    Ok(()) => {
+                        current = Arc::new(next);
+                        snapshot.send_replace(Arc::clone(&current));
+                        Ok(result)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        // A dropped caller must not cancel the already-accepted mutation.
+        let _ = response.send(result);
     }
 }
 
@@ -423,7 +529,14 @@ where
     let backup = with_suffix(file, &format!(".corrupt-{timestamp}"));
     // Preserve legacy startup behavior: a backup failure is non-fatal; the atomic
     // default write below still replaces the unreadable active file.
-    let _ = rename_with_retry(file, &backup).await;
+    if let Err(error) = rename_with_retry(file, &backup).await {
+        eprintln!(
+            "[config-store] 损坏文件备份失败（{} → {}）：{}",
+            file.display(),
+            backup.display(),
+            error
+        );
+    }
     persist(file, &default).await?;
     Ok(default)
 }

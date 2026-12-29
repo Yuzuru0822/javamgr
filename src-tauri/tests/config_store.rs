@@ -473,3 +473,100 @@ async fn atomic_writes_leave_valid_json_no_tmp_and_support_concurrent_calls() {
         assert!(!entry.file_name().to_string_lossy().ends_with(".tmp"));
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn snapshot_reads_do_not_wait_for_blocked_filesystem_rename() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    let root = TempDir::new().unwrap();
+    let (paths, store) = make_store(&root).await;
+    // Allow no sharing on the destination so rename retries remain in flight.
+    let destination_guard = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&paths.projects_file)
+        .unwrap();
+    let writer = {
+        let store = Arc::clone(&store);
+        tokio::spawn(async move { store.create_project(project_input("NonBlockingRead")).await })
+    };
+    let temp = {
+        let mut value = paths.projects_file.as_os_str().to_owned();
+        value.push(".tmp");
+        std::path::PathBuf::from(value)
+    };
+    let mut temp_observed = false;
+    for _ in 0..100 {
+        if temp.exists() {
+            temp_observed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(temp_observed, "writer never reached the atomic rename");
+
+    let read_during_rename =
+        tokio::time::timeout(Duration::from_millis(50), store.list_projects()).await;
+    drop(destination_guard);
+    writer.await.unwrap().unwrap();
+
+    let snapshot = read_during_rename.expect("snapshot read was blocked by filesystem persistence");
+    assert!(
+        snapshot.is_empty(),
+        "read must observe the last committed snapshot"
+    );
+    assert_eq!(store.list_projects().await.len(), 1);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn corrupt_backup_failure_writes_eprintln_diagnostic() {
+    const ROOT_ENV: &str = "JAVAMGR_TEST_CORRUPT_BACKUP_ROOT";
+    if let Ok(root) = std::env::var(ROOT_ENV) {
+        let result = ConfigStore::init(AppPaths::new(root)).await;
+        assert!(
+            result.is_err(),
+            "the locked active file must remain an error"
+        );
+        return;
+    }
+
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = TempDir::new().unwrap();
+    let paths = AppPaths::new(root.path());
+    ensure_dirs(&paths).await.unwrap();
+    tokio::fs::write(&paths.projects_file, "{not-json")
+        .await
+        .unwrap();
+    // Read/write sharing lets the child parse the file, while denying delete
+    // sharing makes both the backup rename and replacement rename fail.
+    let _locked_corrupt_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(1 | 2)
+        .open(&paths.projects_file)
+        .unwrap();
+
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("corrupt_backup_failure_writes_eprintln_diagnostic")
+        .arg("--nocapture")
+        .env(ROOT_ENV, root.path())
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "diagnostic child failed\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("备份失败") && stderr.contains("projects.json"),
+        "missing backup failure diagnostic\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}

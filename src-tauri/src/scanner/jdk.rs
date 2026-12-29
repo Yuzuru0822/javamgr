@@ -4,6 +4,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -184,6 +185,8 @@ fn version_command(java_exe: &Path) -> Command {
     command
 }
 
+const JAVA_VERSION_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+
 async fn probe_java_version(java_exe: &Path, timeout: Duration) -> Option<(String, String)> {
     let mut command = version_command(java_exe);
     command
@@ -196,12 +199,68 @@ async fn probe_java_version(java_exe: &Path, timeout: Duration) -> Option<(Strin
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let child = command.spawn().ok()?;
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .ok()?
-        .ok()?;
-    parse_java_version_output(&output.stdout, &output.stderr)
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let mut stdout_bytes = Vec::with_capacity(4096);
+    let mut stderr_bytes = Vec::with_capacity(4096);
+    let mut stdout_done = false;
+    let mut stderr_done = false;
+    let mut exited = false;
+    let mut stdout_chunk = [0_u8; 8192];
+    let mut stderr_chunk = [0_u8; 8192];
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    loop {
+        if exited && stdout_done && stderr_done {
+            break;
+        }
+        tokio::select! {
+            () = &mut deadline => {
+                let _ = child.kill().await;
+                return None;
+            }
+            _ = child.wait(), if !exited => {
+                // Exit status is deliberately ignored: older JDKs may return
+                // non-zero while still printing a usable -version payload.
+                exited = true;
+            }
+            result = stdout.read(&mut stdout_chunk), if !stdout_done => {
+                match result {
+                    Ok(0) | Err(_) => stdout_done = true,
+                    Ok(read) => {
+                        let remaining = JAVA_VERSION_MAX_OUTPUT_BYTES - stdout_bytes.len();
+                        stdout_bytes.extend_from_slice(&stdout_chunk[..read.min(remaining)]);
+                        if stdout_bytes.len() == JAVA_VERSION_MAX_OUTPUT_BYTES {
+                            stdout_done = true;
+                        }
+                    }
+                }
+            }
+            result = stderr.read(&mut stderr_chunk), if !stderr_done => {
+                match result {
+                    Ok(0) | Err(_) => stderr_done = true,
+                    Ok(read) => {
+                        let remaining = JAVA_VERSION_MAX_OUTPUT_BYTES - stderr_bytes.len();
+                        stderr_bytes.extend_from_slice(&stderr_chunk[..read.min(remaining)]);
+                        if stderr_bytes.len() == JAVA_VERSION_MAX_OUTPUT_BYTES {
+                            stderr_done = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (stdout_done && stdout_bytes.len() == JAVA_VERSION_MAX_OUTPUT_BYTES)
+            || (stderr_done && stderr_bytes.len() == JAVA_VERSION_MAX_OUTPUT_BYTES)
+        {
+            // Match execFile maxBuffer semantics: retain the bounded prefix,
+            // stop the probe, then parse any version found in that prefix.
+            let _ = child.kill().await;
+            break;
+        }
+    }
+    parse_java_version_output(&stdout_bytes, &stderr_bytes)
 }
 
 fn build_name(version: &str, vendor: &str) -> String {
@@ -449,5 +508,68 @@ mod tests {
             probed,
             Some(("21.0.1".to_owned(), "Eclipse Adoptium".to_owned()))
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn java_version_probe_stops_reading_at_64_kib_per_stream() {
+        let root = tempfile::TempDir::new().unwrap();
+        let probe = root.path().join("overflow-java.cmd");
+        tokio::fs::write(
+            &probe,
+            concat!(
+                "@echo off\r\n",
+                "@echo openjdk version \"21.0.2\" 1>&2\r\n",
+                "@echo Eclipse Temurin Runtime 1>&2\r\n",
+                "@powershell.exe -NoProfile -Command \"[Console]::Error.Write('x' * 131072); Start-Sleep -Seconds 2\"\r\n",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let probed = probe_java_version(&probe, Duration::from_secs(1)).await;
+
+        assert_eq!(
+            probed,
+            Some(("21.0.2".to_owned(), "Eclipse Adoptium".to_owned())),
+            "the version prefix should survive output truncation"
+        );
+        assert!(started.elapsed() < Duration::from_millis(1500));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn java_version_probe_still_times_out_without_output() {
+        let root = tempfile::TempDir::new().unwrap();
+        let probe = root.path().join("timeout-java.cmd");
+        tokio::fs::write(
+            &probe,
+            "@echo off\r\n@for /L %i in (1,1,1000000) do @rem\r\n",
+        )
+        .await
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let probed = probe_java_version(&probe, Duration::from_millis(50)).await;
+
+        assert_eq!(probed, None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn java_version_probe_parses_output_from_nonzero_exit() {
+        let root = tempfile::TempDir::new().unwrap();
+        let probe = root.path().join("nonzero-java.cmd");
+        tokio::fs::write(
+            &probe,
+            "@echo off\r\n@echo openjdk version \"17.0.14\" 1>&2\r\n@echo OpenJDK Runtime Environment 1>&2\r\n@exit /b 7\r\n",
+        )
+        .await
+        .unwrap();
+
+        let probed = probe_java_version(&probe, Duration::from_secs(2)).await;
+        assert_eq!(probed, Some(("17.0.14".to_owned(), "OpenJDK".to_owned())));
     }
 }

@@ -475,6 +475,31 @@ async fn local_repo_resolution_uses_explicit_then_settings_then_existing_default
     );
 }
 
+#[tokio::test]
+async fn empty_explicit_local_repo_falls_back_to_settings() {
+    let root = TempDir::new().unwrap();
+    let settings = root.path().join("settings.xml");
+    tokio::fs::write(
+        &settings,
+        "<settings><localRepository>settings-repo</localRepository></settings>",
+    )
+    .await
+    .unwrap();
+    let mut value = maven("m", r"D:\maven", DiscoverySource::Manual);
+    value.local_repo_path = Some(String::new());
+    value.settings_path = Some(settings.to_string_lossy().into_owned());
+
+    assert_eq!(
+        resolve_local_repo_with_home(&value, Some(root.path())).await,
+        Some(
+            root.path()
+                .join("settings-repo")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+}
+
 async fn touch_jar(root: &Path, relative: &str, size: usize) -> PathBuf {
     let path = root.join(relative);
     tokio::fs::create_dir_all(path.parent().unwrap())

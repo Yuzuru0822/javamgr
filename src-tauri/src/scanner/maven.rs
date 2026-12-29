@@ -267,7 +267,11 @@ pub async fn resolve_local_repo_with_home(
     maven: &Maven,
     home_dir: Option<&Path>,
 ) -> Option<String> {
-    if let Some(explicit) = &maven.local_repo_path {
+    if let Some(explicit) = maven
+        .local_repo_path
+        .as_ref()
+        .filter(|path| !path.is_empty())
+    {
         return Some(explicit.clone());
     }
     if let Some(settings) = &maven.settings_path {
