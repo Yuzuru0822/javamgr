@@ -1,0 +1,206 @@
+use std::sync::Arc;
+
+use axum::{
+    body::Bytes,
+    extract::State,
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+
+use super::{
+    tools::{apply_tool_defaults, is_known_tool, tool_definitions},
+    McpBackend,
+};
+
+#[derive(Clone)]
+struct ProtocolState {
+    backend: Arc<dyn McpBackend>,
+}
+
+pub fn router(backend: Arc<dyn McpBackend>) -> Router {
+    let state = ProtocolState { backend };
+    Router::new()
+        .route("/mcp", post(handle_post).fallback(method_not_allowed))
+        .fallback(not_found)
+        .with_state(state)
+}
+
+async fn handle_post(
+    State(state): State<ProtocolState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = validate_streamable_headers(&headers) {
+        return response;
+    }
+    let request: Value = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                error_body(Value::Null, -32700, "Parse error: Invalid JSON"),
+            );
+        }
+    };
+    let Some(object) = request.as_object() else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            error_body(Value::Null, -32600, "Invalid Request"),
+        );
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            error_body(Value::Null, -32600, "Invalid Request"),
+        );
+    }
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            error_body(Value::Null, -32600, "Invalid Request"),
+        );
+    };
+    if !object.contains_key("id") {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let id = object.get("id").cloned().unwrap_or(Value::Null);
+    match dispatch(state, method, &request).await {
+        Ok(result) => json_response(StatusCode::OK, success_body(id, result)),
+        Err(error) => json_response(StatusCode::OK, error_body(id, error.code, &error.message)),
+    }
+}
+
+fn validate_streamable_headers(headers: &HeaderMap) -> Result<(), Response> {
+    let accept = headers
+        .get(header::ACCEPT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if !accept.contains("application/json") || !accept.contains("text/event-stream") {
+        return Err(json_response(
+            StatusCode::NOT_ACCEPTABLE,
+            error_body(
+                Value::Null,
+                -32000,
+                "Not Acceptable: Client must accept both application/json and text/event-stream",
+            ),
+        ));
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    if !content_type.eq_ignore_ascii_case("application/json") && !content_type.ends_with("+json") {
+        return Err(json_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            error_body(
+                Value::Null,
+                -32000,
+                "Unsupported Media Type: Content-Type must be application/json",
+            ),
+        ));
+    }
+    Ok(())
+}
+
+struct RpcError {
+    code: i32,
+    message: String,
+}
+
+impl RpcError {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+async fn dispatch(state: ProtocolState, method: &str, request: &Value) -> Result<Value, RpcError> {
+    match method {
+        "initialize" => {
+            let protocol_version = request
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("2025-03-26");
+            Ok(json!({
+                "protocolVersion":protocol_version,
+                "capabilities":{"tools":{"listChanged":true}},
+                "serverInfo":{"name":"javamgr","version":state.backend.version()},
+                "instructions":"Windows Java 进程管理器：纳管预构建 jar 项目的启停/状态/日志，支持新建/编辑/删除项目与全部启动/停止（与 GUI 面板同源等价）；批量导入流程：scan_jars 扫描目录 → batch_create_projects 批量纳管。project 参数支持 id、精确名称、大小写不敏感名称或唯一前缀；jdkId 用 list_jdks 查询，构建配置 mavenId 用 list_mavens 查询。"
+            }))
+        }
+        "notifications/initialized" | "notifications/cancelled" => Ok(Value::Null),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({"tools":tool_definitions()})),
+        "tools/call" => call_tool(state, request).await,
+        _ => Err(RpcError::new(-32601, format!("Method not found: {method}"))),
+    }
+}
+
+async fn call_tool(state: ProtocolState, request: &Value) -> Result<Value, RpcError> {
+    let Some(params) = request.get("params").and_then(Value::as_object) else {
+        return Err(RpcError::new(-32602, "Invalid tools/call params"));
+    };
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return Err(RpcError::new(-32602, "Tool name is required"));
+    };
+    if !is_known_tool(name) {
+        return Err(RpcError::new(-32602, format!("Tool {name} not found")));
+    }
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let arguments = apply_tool_defaults(name, arguments).map_err(|error| {
+        RpcError::new(
+            -32602,
+            format!("Invalid arguments for tool {name}: {error}"),
+        )
+    })?;
+    let (payload, is_error) = match state.backend.call_tool(name, arguments).await {
+        Ok(payload) => (payload, false),
+        Err(error) => {
+            let payload = serde_json::to_value(&error)
+                .unwrap_or_else(|_| json!({"code":"INTERNAL","message":error.message}));
+            (payload, true)
+        }
+    };
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| {
+        "{\"code\":\"INTERNAL\",\"message\":\"JSON serialization failed\"}".to_owned()
+    });
+    Ok(json!({
+        "content":[{"type":"text","text":text}],
+        "isError":is_error
+    }))
+}
+
+fn success_body(id: Value, result: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"result":result})
+}
+
+fn error_body(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","error":{"code":code,"message":message},"id":id})
+}
+
+fn json_response(status: StatusCode, body: Value) -> Response {
+    (status, Json(body)).into_response()
+}
+
+async fn method_not_allowed() -> Response {
+    json_response(
+        StatusCode::METHOD_NOT_ALLOWED,
+        error_body(Value::Null, -32000, "Method not allowed."),
+    )
+}
+
+async fn not_found() -> Response {
+    (StatusCode::NOT_FOUND, Json(json!({"error":"Not Found"}))).into_response()
+}
