@@ -1,7 +1,12 @@
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
+use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    sync::Mutex,
+    task::JoinSet,
+};
 
 use crate::error::{AppError, AppResult, IpcErrorCode};
 
@@ -93,78 +98,158 @@ pub async fn run_stdio_bridge() -> AppResult<()> {
     .await
 }
 
-/// Generic newline-delimited JSON-RPC to Streamable HTTP forwarding. No method-name
-/// routing or logging is permitted on stdout; the caller receives only peer messages.
+/// Generic full-duplex newline JSON-RPC forwarding. Requests are independent tasks;
+/// responses can overtake each other, while one stdout mutex prevents byte interleaving.
 pub async fn run_stdio_bridge_with_options<R, W>(
     stdin: R,
-    mut stdout: W,
+    stdout: W,
     options: BridgeDiscoveryOptions,
 ) -> AppResult<()>
 where
     R: AsyncRead + Unpin,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let port = discover_main_instance_port(&options).await?;
     let client = reqwest::Client::new();
+    let stdout = Arc::new(Mutex::new(stdout));
+    let mut tasks = JoinSet::new();
     let mut lines = BufReader::new(stdin).lines();
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|error| internal_error(format!("读取 stdio JSON-RPC 失败：{error}")))?
-    {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let response = client
-            .post(format!("http://127.0.0.1:{port}/mcp"))
-            .header("content-type", "application/json")
-            .header("accept", "application/json, text/event-stream")
-            .body(line)
-            .send()
-            .await
-            .map_err(|error| internal_error(format!("转发至 javamgr 主实例失败：{error}")))?;
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default()
-            .to_owned();
-        let body = response
-            .text()
-            .await
-            .map_err(|error| internal_error(format!("读取主实例响应失败：{error}")))?;
-        if body.trim().is_empty() {
-            continue;
-        }
-        if content_type.contains("text/event-stream") {
-            let mut forwarded = false;
-            for line in body.lines() {
-                if let Some(data) = line.strip_prefix("data:") {
-                    let data = data.trim();
-                    if !data.is_empty() {
-                        write_protocol_line(&mut stdout, data).await?;
-                        forwarded = true;
-                    }
+
+    loop {
+        tokio::select! {
+            next = lines.next_line() => {
+                let line = next
+                    .map_err(|error| internal_error(format!("读取 stdio JSON-RPC 失败：{error}")))?;
+                let Some(line) = line else {
+                    break;
+                };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let client = client.clone();
+                let stdout = stdout.clone();
+                tasks.spawn(async move {
+                    forward_message(client, port, line, stdout).await
+                });
+            }
+            completed = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(completed) = completed {
+                    handle_forward_task(completed)?;
                 }
             }
-            if !forwarded {
-                return Err(internal_error(
-                    "主实例 SSE 响应不含 JSON-RPC data".to_owned(),
-                ));
-            }
-        } else {
-            serde_json::from_str::<Value>(&body)
-                .map_err(|error| internal_error(format!("主实例返回非 JSON-RPC 响应：{error}")))?;
-            write_protocol_line(&mut stdout, body.trim()).await?;
         }
+    }
+
+    // stdin EOF only closes the input side: every accepted response is drained first.
+    while let Some(completed) = tasks.join_next().await {
+        handle_forward_task(completed)?;
     }
     Ok(())
 }
 
-async fn write_protocol_line<W>(stdout: &mut W, message: &str) -> AppResult<()>
+fn handle_forward_task(completed: Result<AppResult<()>, tokio::task::JoinError>) -> AppResult<()> {
+    match completed {
+        Ok(result) => result,
+        Err(error) => Err(internal_error(format!("HTTP 转发任务失败：{error}"))),
+    }
+}
+
+async fn forward_message<W>(
+    client: reqwest::Client,
+    port: u16,
+    line: String,
+    stdout: Arc<Mutex<W>>,
+) -> AppResult<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .body(line)
+        .send()
+        .await
+        .map_err(|error| internal_error(format!("转发至 javamgr 主实例失败：{error}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(internal_error(format!(
+            "javamgr 主实例返回 HTTP {status}，已丢弃响应正文"
+        )));
+    }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    if content_type.contains("text/event-stream") {
+        return forward_sse(response, stdout).await;
+    }
+
+    let body = response
+        .text()
+        .await
+        .map_err(|error| internal_error(format!("读取主实例响应失败：{error}")))?;
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    serde_json::from_str::<Value>(&body)
+        .map_err(|error| internal_error(format!("主实例返回非 JSON-RPC 响应：{error}")))?;
+    write_protocol_line(&stdout, body.trim()).await
+}
+
+async fn forward_sse<W>(response: reqwest::Response, stdout: Arc<Mutex<W>>) -> AppResult<()>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stream = response.bytes_stream();
+    let mut buffered = Vec::new();
+    let mut forwarded = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk =
+            chunk.map_err(|error| internal_error(format!("读取主实例 SSE 流失败：{error}")))?;
+        buffered.extend_from_slice(&chunk);
+        while let Some(newline) = buffered.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = buffered.drain(..=newline).collect();
+            forwarded |= forward_sse_line(&line, &stdout).await?;
+        }
+    }
+    if !buffered.is_empty() {
+        forwarded |= forward_sse_line(&buffered, &stdout).await?;
+    }
+    if !forwarded {
+        return Err(internal_error(
+            "主实例 SSE 响应不含 JSON-RPC data".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn forward_sse_line<W>(line: &[u8], stdout: &Arc<Mutex<W>>) -> AppResult<bool>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let line = std::str::from_utf8(line)
+        .map_err(|error| internal_error(format!("主实例 SSE 不是 UTF-8：{error}")))?;
+    let Some(data) = line.trim_end().strip_prefix("data:") else {
+        return Ok(false);
+    };
+    let data = data.trim();
+    if data.is_empty() {
+        return Ok(false);
+    }
+    serde_json::from_str::<Value>(data)
+        .map_err(|error| internal_error(format!("主实例 SSE data 不是 JSON-RPC：{error}")))?;
+    write_protocol_line(stdout, data).await?;
+    Ok(true)
+}
+
+async fn write_protocol_line<W>(stdout: &Mutex<W>, message: &str) -> AppResult<()>
 where
     W: AsyncWrite + Unpin,
 {
+    let mut stdout = stdout.lock().await;
     stdout
         .write_all(message.as_bytes())
         .await

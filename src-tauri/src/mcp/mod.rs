@@ -21,6 +21,7 @@ pub use bridge::{
 pub use port::{
     probe_javamgr_server, McpPortControl, PortProbeResult, SystemPortControl, JAVAMGR_SERVER_NAME,
 };
+pub use protocol::{LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use tools::TOOL_NAMES;
 
 #[async_trait]
@@ -211,7 +212,13 @@ impl McpHost {
             Ok(Err(error)) => Err(internal_error(format!("MCP HTTP 任务结束失败：{error}"))),
             Err(_) => {
                 running.task.abort();
-                Ok(())
+                match running.task.await {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.is_cancelled() => Ok(()),
+                    Err(error) => Err(internal_error(format!(
+                        "MCP HTTP 强制停止任务失败：{error}"
+                    ))),
+                }
             }
         }
     }
@@ -254,5 +261,106 @@ fn internal_error(message: String) -> AppError {
         code: IpcErrorCode::Internal,
         message,
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestBackend {
+        port: u16,
+        port_file: PathBuf,
+        info: std::sync::Mutex<McpInfo>,
+    }
+
+    impl TestBackend {
+        fn new(port: u16, port_file: PathBuf) -> Self {
+            let info = McpInfo {
+                enabled: false,
+                port,
+                url: format!("http://127.0.0.1:{port}/mcp"),
+                bridge_command: "javamgr.exe --mcp-stdio".to_owned(),
+                error: None,
+                occupant_name: None,
+            };
+            Self {
+                port,
+                port_file,
+                info: std::sync::Mutex::new(info),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl McpBackend for TestBackend {
+        async fn call_tool(&self, _name: &str, _args: Value) -> AppResult<Value> {
+            Ok(Value::Null)
+        }
+
+        fn version(&self) -> String {
+            "test".to_owned()
+        }
+
+        fn mcp_enabled(&self) -> bool {
+            true
+        }
+
+        fn mcp_port(&self) -> u16 {
+            self.port
+        }
+
+        fn mcp_port_file(&self) -> PathBuf {
+            self.port_file.clone()
+        }
+
+        fn bridge_command(&self) -> String {
+            "javamgr.exe --mcp-stdio".to_owned()
+        }
+
+        fn mcp_info(&self) -> McpInfo {
+            self.info.lock().expect("info lock").clone()
+        }
+
+        fn set_mcp_info(&self, info: McpInfo) {
+            *self.info.lock().expect("info lock") = info;
+        }
+    }
+
+    struct HoldListener {
+        _listener: TcpListener,
+    }
+
+    impl Drop for HoldListener {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    #[tokio::test]
+    async fn reentrant_start_waits_for_aborted_listener_task_to_finish() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("held listener");
+        let port = listener.local_addr().expect("held port").port();
+        let temp = tempfile::tempdir().expect("abort test temp dir");
+        let backend = Arc::new(TestBackend::new(port, temp.path().join("mcp.port")));
+        let host = McpHost::new(backend);
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _listener = HoldListener {
+                _listener: listener,
+            };
+            let _shutdown_rx = shutdown_rx;
+            std::future::pending::<()>().await;
+        });
+        *host.running.lock().await = Some(RunningHost { shutdown, task });
+
+        let info = host.start().await.expect("reentrant start result");
+        assert!(
+            info.enabled,
+            "old aborted listener was still bound during restart: {info:?}"
+        );
+        host.stop().await.expect("stop restarted host");
     }
 }

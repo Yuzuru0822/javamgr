@@ -10,12 +10,21 @@ use std::{
 };
 
 use async_trait::async_trait;
+use axum::{
+    body::{Body, Bytes},
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::post as axum_post,
+    Json, Router,
+};
+use futures_util::{stream, StreamExt};
 use java_mgr::{
     contracts::McpInfo,
     error::{AppError, AppResult, IpcErrorCode},
     mcp::{
-        discover_main_instance_port, run_stdio_bridge_with_options, BridgeDiscoveryOptions,
-        McpBackend, McpHost, McpPortControl, PortProbeResult,
+        discover_main_instance_port, probe_javamgr_server, run_stdio_bridge_with_options,
+        BridgeDiscoveryOptions, McpBackend, McpHost, McpPortControl, PortProbeResult,
     },
 };
 use serde_json::{json, Value};
@@ -90,6 +99,10 @@ impl FakeBackend {
 
     fn fail_next(&self, error: AppError) {
         *self.next_result.lock().expect("result lock") = Some(Err(error));
+    }
+
+    fn return_next(&self, payload: Value) {
+        *self.next_result.lock().expect("result lock") = Some(Ok(payload));
     }
 }
 
@@ -195,6 +208,140 @@ async fn free_port() -> u16 {
         .port()
 }
 
+#[derive(Clone)]
+enum DummyBehavior {
+    OutOfOrder,
+    Sse,
+    HttpError,
+    Probe,
+    ProbeLarge,
+}
+
+#[derive(Clone)]
+struct DummyHttpState {
+    behavior: DummyBehavior,
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+struct DummyServer {
+    port: u16,
+    requests: Arc<Mutex<Vec<Value>>>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl DummyServer {
+    async fn stop(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        self.task.await.expect("dummy HTTP task");
+    }
+}
+
+async fn dummy_handler(State(state): State<DummyHttpState>, body: Bytes) -> Response {
+    if matches!(state.behavior, DummyBehavior::ProbeLarge) {
+        return Json(json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "result":{
+                "protocolVersion":"2025-11-25",
+                "capabilities":{},
+                "serverInfo":{"name":"javamgr","version":"1.0"},
+                "padding":"x".repeat(1_048_600)
+            }
+        }))
+        .into_response();
+    }
+    let request: Value = serde_json::from_slice(&body).expect("dummy request JSON");
+    state
+        .requests
+        .lock()
+        .expect("dummy requests lock")
+        .push(request.clone());
+    if request["method"] == "initialize" {
+        let version = request
+            .pointer("/params/protocolVersion")
+            .and_then(Value::as_str)
+            .unwrap_or("2025-11-25");
+        return Json(json!({
+            "jsonrpc":"2.0",
+            "id":request["id"],
+            "result":{
+                "protocolVersion":version,
+                "capabilities":{"tools":{"listChanged":true}},
+                "serverInfo":{"name":"javamgr","version":"1.0"}
+            }
+        }))
+        .into_response();
+    }
+    match state.behavior {
+        DummyBehavior::OutOfOrder => {
+            let id = request["id"].as_u64().expect("numeric request id");
+            tokio::time::sleep(Duration::from_millis(if id == 20 { 250 } else { 25 })).await;
+            Json(json!({"jsonrpc":"2.0","id":id,"result":{"delayed":id}})).into_response()
+        }
+        DummyBehavior::Sse => {
+            let chunks = vec![
+                (25, "data: {\"jsonrpc\":\"2.0\",\"id\":30,"),
+                (50, "\"result\":{\"part\":1}}\n\n"),
+                (
+                    500,
+                    "data: {\"jsonrpc\":\"2.0\",\"id\":31,\"result\":{\"part\":2}}\n\n",
+                ),
+            ];
+            let events = stream::iter(chunks).then(|(delay, chunk)| async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                Ok::<Bytes, std::io::Error>(Bytes::from(chunk))
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(events))
+                .expect("SSE response")
+        }
+        DummyBehavior::HttpError => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error":"JSON error page must not reach stdout"})),
+        )
+            .into_response(),
+        DummyBehavior::Probe | DummyBehavior::ProbeLarge => {
+            unreachable!("probe behaviors only handle initialize")
+        }
+    }
+}
+
+async fn spawn_dummy_server(behavior: DummyBehavior) -> DummyServer {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("dummy HTTP listener");
+    let port = listener.local_addr().expect("dummy HTTP address").port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let state = DummyHttpState {
+        behavior,
+        requests: requests.clone(),
+    };
+    let app = Router::new()
+        .route("/mcp", axum_post(dummy_handler))
+        .with_state(state);
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        {
+            eprintln!("dummy HTTP server failed: {error}");
+        }
+    });
+    DummyServer {
+        port,
+        requests,
+        shutdown: Some(shutdown),
+        task,
+    }
+}
+
 async fn running_host() -> (McpHost, Arc<FakeBackend>, u16, TempDir) {
     let temp = tempfile::tempdir().expect("temp dir");
     let port = free_port().await;
@@ -231,6 +378,22 @@ fn initialize(id: i32) -> Value {
             "clientInfo": { "name": "rust-test", "version": "1.0" }
         }
     })
+}
+
+async fn call_tool(port: u16, id: i32, name: &str, arguments: Value) -> Value {
+    post(
+        port,
+        json!({
+            "jsonrpc":"2.0",
+            "id":id,
+            "method":"tools/call",
+            "params":{"name":name,"arguments":arguments}
+        }),
+    )
+    .await
+    .json()
+    .await
+    .expect("tools/call JSON")
 }
 
 #[tokio::test]
@@ -394,7 +557,7 @@ async fn tools_call_returns_json_text_and_applies_schema_defaults() {
     .await
     .expect("tools/call JSON");
     assert!(body.get("error").is_none());
-    assert_eq!(body["result"]["isError"], false);
+    assert!(body["result"].get("isError").is_none());
     assert_eq!(body["result"]["content"][0]["type"], "text");
     let text = body["result"]["content"][0]["text"]
         .as_str()
@@ -440,9 +603,145 @@ async fn domain_errors_are_tool_results_not_json_rpc_errors() {
             .expect("error JSON text"),
     )
     .expect("domain error payload");
-    assert_eq!(payload["code"], "CONFLICT");
-    assert_eq!(payload["message"], "项目正在运行");
-    assert_eq!(payload["details"]["project"], "demo");
+    assert_eq!(payload, json!({"error":"项目正在运行"}));
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn schema_invalid_arguments_are_rejected_before_backend() {
+    let (host, backend, port, _temp) = running_host().await;
+    let valid_batch_item = json!({"name":"demo","jarPath":"D:\\demo.jar","jdkId":"jdk-17"});
+    let cases = vec![
+        ("get_status", json!({})),
+        ("get_status", json!({"project":"demo","extra":true})),
+        ("get_status", json!({"project":7})),
+        ("stop_project", json!({"project":"demo","timeoutMs":99})),
+        ("stop_project", json!({"project":"demo","timeoutMs":120001})),
+        ("stop_project", json!({"project":"demo","timeoutMs":8000.5})),
+        ("read_logs", json!({"project":"","source":"auto"})),
+        ("read_logs", json!({"project":"demo","source":"invalid"})),
+        (
+            "update_project",
+            json!({"project":"demo","logFilePath":false}),
+        ),
+        ("delete_project", json!({"project":"demo"})),
+        ("delete_project", json!({"project":"demo","confirm":"yes"})),
+        ("batch_create_projects", json!({"projects":[]})),
+        (
+            "batch_create_projects",
+            json!({"projects":vec![valid_batch_item.clone();201]}),
+        ),
+        (
+            "batch_create_projects",
+            json!({"projects":[{"name":"demo","jarPath":"D:\\demo.jar"}]}),
+        ),
+        (
+            "batch_create_projects",
+            json!({"projects":[{"name":"demo","jarPath":"D:\\demo.jar","jdkId":"jdk-17","jvmArgs":"bad"}]}),
+        ),
+        (
+            "create_project",
+            json!({"name":"demo","jarPath":"D:\\demo.jar","jdkId":"jdk-17","envVars":{"A":1}}),
+        ),
+    ];
+
+    for (index, (name, arguments)) in cases.into_iter().enumerate() {
+        let body = call_tool(port, 100 + index as i32, name, arguments).await;
+        assert_eq!(body["error"]["code"], -32602, "case {index}: {name}");
+        assert!(body.get("result").is_none(), "case {index}: {name}");
+    }
+    assert!(backend.calls().is_empty(), "invalid input reached backend");
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn nullable_update_fields_remain_valid_and_reach_backend() {
+    let (host, backend, port, _temp) = running_host().await;
+    let arguments = json!({
+        "project":"demo",
+        "logFilePath":null,
+        "encodingOverride":null,
+        "mavenId":null,
+        "buildCommand":null,
+        "buildDir":null
+    });
+    let body = call_tool(port, 120, "update_project", arguments.clone()).await;
+    assert!(body.get("error").is_none());
+    assert!(body["result"].get("isError").is_none());
+    assert_eq!(
+        backend.calls(),
+        vec![("update_project".to_owned(), arguments)]
+    );
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn operation_ok_false_payloads_are_tool_errors() {
+    let (host, backend, port, _temp) = running_host().await;
+    for (index, name) in ["start_project", "stop_project", "restart_project"]
+        .into_iter()
+        .enumerate()
+    {
+        backend.return_next(json!({"ok":false,"error":"operation failed"}));
+        let body = call_tool(port, 130 + index as i32, name, json!({"project":"demo"})).await;
+        assert_eq!(body["result"]["isError"], true, "{name}");
+        let payload: Value = serde_json::from_str(
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .expect("operation error text"),
+        )
+        .expect("operation error JSON");
+        assert_eq!(payload["error"], "operation failed");
+    }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn batch_create_is_error_only_when_every_creation_fails() {
+    let (host, backend, port, _temp) = running_host().await;
+    let arguments = json!({
+        "projects":[{"name":"demo","jarPath":"D:\\demo.jar","jdkId":"jdk-17"}]
+    });
+    for (index, (payload, expect_error)) in [
+        (json!({"created":1,"skipped":0,"failed":1}), false),
+        (json!({"created":0,"skipped":0,"failed":2}), true),
+        (json!({"created":2,"skipped":0,"failed":0}), false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        backend.return_next(payload);
+        let body = call_tool(
+            port,
+            140 + index as i32,
+            "batch_create_projects",
+            arguments.clone(),
+        )
+        .await;
+        assert_eq!(
+            body["result"].get("isError").and_then(Value::as_bool),
+            expect_error.then_some(true),
+            "batch case {index}"
+        );
+    }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn log_error_payloads_are_tool_errors_even_when_backend_returns_ok() {
+    let (host, backend, port, _temp) = running_host().await;
+    for (index, name) in ["read_logs", "search_logs"].into_iter().enumerate() {
+        backend.return_next(json!({"error":"log unavailable"}));
+        let body = call_tool(port, 150 + index as i32, name, json!({"project":"demo"})).await;
+        assert_eq!(body["result"]["isError"], true, "{name}");
+        let payload: Value = serde_json::from_str(
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .expect("log error text"),
+        )
+        .expect("log error JSON");
+        assert_eq!(payload, json!({"error":"log unavailable"}));
+    }
     host.stop().await.expect("stop host");
 }
 
@@ -716,4 +1015,173 @@ async fn stdio_discovery_falls_back_to_scan_after_stale_port_file() {
     assert_eq!(defaults.probe_from, 7777);
     assert_eq!(defaults.probe_to, 7786);
     host.stop().await.expect("stop host");
+}
+
+async fn dummy_bridge_options(port: u16) -> (TempDir, BridgeDiscoveryOptions) {
+    let temp = tempfile::tempdir().expect("dummy bridge temp dir");
+    let port_file = temp.path().join("mcp.port");
+    tokio::fs::write(&port_file, format!("{port}\n"))
+        .await
+        .expect("dummy bridge port file");
+    let options = BridgeDiscoveryOptions {
+        port_file,
+        probe_from: port,
+        probe_to: port,
+        probe_timeout: Duration::from_millis(500),
+    };
+    (temp, options)
+}
+
+#[tokio::test]
+async fn initialize_unsupported_version_returns_server_latest() {
+    let (host, _backend, port, _temp) = running_host().await;
+    let mut request = initialize(160);
+    request["params"]["protocolVersion"] = json!("2099-01-01");
+    let body: Value = post(port, request)
+        .await
+        .json()
+        .await
+        .expect("unsupported version response");
+    assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn port_probe_uses_latest_protocol_version() {
+    let server = spawn_dummy_server(DummyBehavior::Probe).await;
+    let result = probe_javamgr_server(server.port, Duration::from_secs(1)).await;
+    assert!(result.ok, "probe failed: {result:?}");
+    let requests = server.requests.lock().expect("requests lock").clone();
+    assert_eq!(requests[0]["params"]["protocolVersion"], "2025-11-25");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn port_probe_rejects_response_larger_than_one_mib() {
+    let server = spawn_dummy_server(DummyBehavior::ProbeLarge).await;
+    let result = probe_javamgr_server(server.port, Duration::from_secs(2)).await;
+    assert!(!result.ok, "oversized probe response was accepted");
+    let reason = result.reason.expect("oversized response reason");
+    assert!(reason.contains("1MiB"), "unexpected reason: {reason}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stdio_pipelines_requests_and_drains_out_of_order_responses_after_eof() {
+    let server = spawn_dummy_server(DummyBehavior::OutOfOrder).await;
+    let (_temp, options) = dummy_bridge_options(server.port).await;
+    let (agent, bridge_side) = tokio::io::duplex(16 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+    let bridge = tokio::spawn(run_stdio_bridge_with_options(
+        bridge_read,
+        bridge_write,
+        options,
+    ));
+    let (agent_read, mut agent_write) = tokio::io::split(agent);
+    let mut responses = BufReader::new(agent_read).lines();
+    agent_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"test/slow\"}\n")
+        .await
+        .expect("write slow request");
+    agent_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"test/fast\"}\n")
+        .await
+        .expect("write fast request");
+    agent_write.shutdown().await.expect("close requests");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), responses.next_line())
+        .await
+        .expect("first response timeout")
+        .expect("first response IO")
+        .expect("first response line");
+    let second = tokio::time::timeout(Duration::from_secs(2), responses.next_line())
+        .await
+        .expect("second response timeout")
+        .expect("second response IO")
+        .expect("second response line");
+    let first: Value = serde_json::from_str(&first).expect("first JSON");
+    let second: Value = serde_json::from_str(&second).expect("second JSON");
+    assert_eq!(first["id"], 21, "fast response must overtake slow response");
+    assert_eq!(second["id"], 20);
+    tokio::time::timeout(Duration::from_secs(2), bridge)
+        .await
+        .expect("EOF drain timeout")
+        .expect("bridge task")
+        .expect("bridge result");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stdio_streams_sse_data_frames_across_arbitrary_chunks() {
+    let server = spawn_dummy_server(DummyBehavior::Sse).await;
+    let (_temp, options) = dummy_bridge_options(server.port).await;
+    let (agent, bridge_side) = tokio::io::duplex(16 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+    let bridge = tokio::spawn(run_stdio_bridge_with_options(
+        bridge_read,
+        bridge_write,
+        options,
+    ));
+    let (agent_read, mut agent_write) = tokio::io::split(agent);
+    let mut responses = BufReader::new(agent_read).lines();
+    agent_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"test/sse\"}\n")
+        .await
+        .expect("write SSE request");
+    agent_write.shutdown().await.expect("close SSE request");
+
+    let first = tokio::time::timeout(Duration::from_millis(250), responses.next_line())
+        .await
+        .expect("first SSE frame was buffered until stream EOF")
+        .expect("first SSE IO");
+    let Some(first) = first else {
+        let result = bridge.await.expect("early SSE bridge task");
+        panic!("bridge ended before first SSE frame: {result:?}");
+    };
+    let first: Value = serde_json::from_str(&first).expect("first SSE JSON");
+    assert_eq!(first["id"], 30);
+    let second = tokio::time::timeout(Duration::from_secs(2), responses.next_line())
+        .await
+        .expect("second SSE timeout")
+        .expect("second SSE IO")
+        .expect("second SSE line");
+    let second: Value = serde_json::from_str(&second).expect("second SSE JSON");
+    assert_eq!(second["id"], 31);
+    tokio::time::timeout(Duration::from_secs(2), bridge)
+        .await
+        .expect("SSE EOF timeout")
+        .expect("SSE bridge task")
+        .expect("SSE bridge result");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn stdio_http_error_status_is_not_forwarded_to_stdout() {
+    let server = spawn_dummy_server(DummyBehavior::HttpError).await;
+    let (_temp, options) = dummy_bridge_options(server.port).await;
+    let (agent, bridge_side) = tokio::io::duplex(16 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+    let bridge = tokio::spawn(run_stdio_bridge_with_options(
+        bridge_read,
+        bridge_write,
+        options,
+    ));
+    let (agent_read, mut agent_write) = tokio::io::split(agent);
+    let mut responses = BufReader::new(agent_read).lines();
+    agent_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"test/error\"}\n")
+        .await
+        .expect("write error request");
+    agent_write.shutdown().await.expect("close error request");
+    let result = tokio::time::timeout(Duration::from_secs(2), bridge)
+        .await
+        .expect("HTTP error bridge timeout")
+        .expect("HTTP error bridge task");
+    assert!(result.is_err(), "HTTP 500 must fail the bridge");
+    let line = tokio::time::timeout(Duration::from_millis(200), responses.next_line())
+        .await
+        .expect("stdout check timeout")
+        .expect("stdout check IO");
+    assert!(line.is_none(), "HTTP error page reached stdout: {line:?}");
+    server.stop().await;
 }

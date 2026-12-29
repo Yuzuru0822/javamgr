@@ -310,3 +310,120 @@ fn apply_create_defaults(arguments: &mut Map<String, Value>) {
     insert_default(arguments, "programArgs", json!([]));
     insert_default(arguments, "envVars", json!({}));
 }
+
+/// Validate the same declared schemas returned by tools/list. This intentionally supports
+/// the JSON Schema keywords used above rather than maintaining a second set of tool rules.
+pub fn validate_tool_arguments(name: &str, arguments: &Value) -> Result<(), String> {
+    let schema = tool_definitions()
+        .into_iter()
+        .find(|tool| tool["name"].as_str() == Some(name))
+        .and_then(|tool| tool.get("inputSchema").cloned())
+        .ok_or_else(|| format!("missing declared input schema for {name}"))?;
+    validate_schema(arguments, &schema, "$")
+}
+
+fn validate_schema(value: &Value, schema: &Value, path: &str) -> Result<(), String> {
+    if let Some(alternatives) = schema.get("anyOf").and_then(Value::as_array) {
+        if alternatives
+            .iter()
+            .any(|alternative| validate_schema(value, alternative, path).is_ok())
+        {
+            return Ok(());
+        }
+        return Err(format!("{path}: value does not match anyOf schemas"));
+    }
+    if let Some(allowed) = schema.get("enum").and_then(Value::as_array) {
+        if !allowed.contains(value) {
+            return Err(format!("{path}: value is not in enum"));
+        }
+    }
+    let Some(kind) = schema.get("type").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    match kind {
+        "object" => {
+            let object = value
+                .as_object()
+                .ok_or_else(|| format!("{path}: expected object"))?;
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for key in required.iter().filter_map(Value::as_str) {
+                    if !object.contains_key(key) {
+                        return Err(format!("{path}: missing required property {key}"));
+                    }
+                }
+            }
+            let properties = schema.get("properties").and_then(Value::as_object);
+            for (key, value) in object {
+                let child_path = format!("{path}.{key}");
+                if let Some(property) = properties.and_then(|properties| properties.get(key)) {
+                    validate_schema(value, property, &child_path)?;
+                    continue;
+                }
+                match schema.get("additionalProperties") {
+                    Some(Value::Bool(false)) => {
+                        return Err(format!("{path}: additionalProperties is false ({key})"));
+                    }
+                    Some(additional @ Value::Object(_)) => {
+                        validate_schema(value, additional, &child_path)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "array" => {
+            let array = value
+                .as_array()
+                .ok_or_else(|| format!("{path}: expected array"))?;
+            if let Some(minimum) = schema.get("minItems").and_then(Value::as_u64) {
+                if array.len() < minimum as usize {
+                    return Err(format!("{path}: fewer than minItems {minimum}"));
+                }
+            }
+            if let Some(maximum) = schema.get("maxItems").and_then(Value::as_u64) {
+                if array.len() > maximum as usize {
+                    return Err(format!("{path}: more than maxItems {maximum}"));
+                }
+            }
+            if let Some(items) = schema.get("items") {
+                for (index, value) in array.iter().enumerate() {
+                    validate_schema(value, items, &format!("{path}[{index}]"))?;
+                }
+            }
+        }
+        "string" => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| format!("{path}: expected string"))?;
+            if let Some(minimum) = schema.get("minLength").and_then(Value::as_u64) {
+                if text.chars().count() < minimum as usize {
+                    return Err(format!("{path}: shorter than minLength {minimum}"));
+                }
+            }
+        }
+        "integer" => {
+            let number = value
+                .as_f64()
+                .filter(|number| number.fract() == 0.0)
+                .ok_or_else(|| format!("{path}: expected integer"))?;
+            if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
+                if number < minimum {
+                    return Err(format!("{path}: below minimum {minimum}"));
+                }
+            }
+            if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
+                if number > maximum {
+                    return Err(format!("{path}: above maximum {maximum}"));
+                }
+            }
+        }
+        "boolean" if !value.is_boolean() => {
+            return Err(format!("{path}: expected boolean"));
+        }
+        "null" if !value.is_null() => {
+            return Err(format!("{path}: expected null"));
+        }
+        "boolean" | "null" => {}
+        other => return Err(format!("{path}: unsupported schema type {other}")),
+    }
+    Ok(())
+}
