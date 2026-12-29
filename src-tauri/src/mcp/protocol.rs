@@ -10,10 +10,21 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::error::AppError;
+
 use super::{
-    tools::{apply_tool_defaults, is_known_tool, tool_definitions},
+    tools::{apply_tool_defaults, is_known_tool, tool_definitions, validate_tool_arguments},
     McpBackend,
 };
+
+pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07",
+];
 
 #[derive(Clone)]
 struct ProtocolState {
@@ -126,10 +137,15 @@ impl RpcError {
 async fn dispatch(state: ProtocolState, method: &str, request: &Value) -> Result<Value, RpcError> {
     match method {
         "initialize" => {
-            let protocol_version = request
+            let requested_version = request
                 .pointer("/params/protocolVersion")
                 .and_then(Value::as_str)
-                .unwrap_or("2025-03-26");
+                .unwrap_or(LATEST_PROTOCOL_VERSION);
+            let protocol_version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested_version) {
+                requested_version
+            } else {
+                LATEST_PROTOCOL_VERSION
+            };
             Ok(json!({
                 "protocolVersion":protocol_version,
                 "capabilities":{"tools":{"listChanged":true}},
@@ -165,21 +181,66 @@ async fn call_tool(state: ProtocolState, request: &Value) -> Result<Value, RpcEr
             format!("Invalid arguments for tool {name}: {error}"),
         )
     })?;
-    let (payload, is_error) = match state.backend.call_tool(name, arguments).await {
-        Ok(payload) => (payload, false),
-        Err(error) => {
-            let payload = serde_json::to_value(&error)
-                .unwrap_or_else(|_| json!({"code":"INTERNAL","message":error.message}));
-            (payload, true)
+    validate_tool_arguments(name, &arguments).map_err(|error| {
+        RpcError::new(
+            -32602,
+            format!("Invalid arguments for tool {name}: {error}"),
+        )
+    })?;
+    let (payload, is_error) = match state.backend.call_tool(name, arguments.clone()).await {
+        Ok(payload) => {
+            let is_error = payload_is_error(name, &payload);
+            (payload, is_error)
         }
+        Err(error) => (app_error_payload(name, &error, &arguments), true),
     };
-    let text = serde_json::to_string(&payload).unwrap_or_else(|_| {
-        "{\"code\":\"INTERNAL\",\"message\":\"JSON serialization failed\"}".to_owned()
-    });
-    Ok(json!({
-        "content":[{"type":"text","text":text}],
-        "isError":is_error
-    }))
+    let text = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"error\":\"JSON serialization failed\"}".to_owned());
+    let mut result = json!({"content":[{"type":"text","text":text}]});
+    if is_error {
+        result["isError"] = Value::Bool(true);
+    }
+    Ok(result)
+}
+
+fn app_error_payload(name: &str, error: &AppError, arguments: &Value) -> Value {
+    let mut payload = json!({"error":error.message});
+    match name {
+        "delete_project" => {
+            payload["code"] = serde_json::to_value(error.code).unwrap_or(json!("INTERNAL"));
+        }
+        "scan_jars" => {
+            payload["rootDir"] = arguments.get("rootDir").cloned().unwrap_or(Value::Null);
+        }
+        "read_logs" => {
+            payload["source"] = arguments
+                .get("source")
+                .cloned()
+                .unwrap_or_else(|| json!("auto"));
+            payload["lines"] = arguments
+                .get("lines")
+                .cloned()
+                .unwrap_or_else(|| json!(200));
+        }
+        _ => {}
+    }
+    payload
+}
+
+fn payload_is_error(name: &str, payload: &Value) -> bool {
+    if payload.get("error").and_then(Value::as_str).is_some() {
+        return true;
+    }
+    match name {
+        "start_project" | "stop_project" | "restart_project" => {
+            payload.get("ok").and_then(Value::as_bool) == Some(false)
+        }
+        "batch_create_projects" => {
+            payload.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0
+                && payload.get("created").and_then(Value::as_u64) == Some(0)
+        }
+        _ => false,
+    }
 }
 
 fn success_body(id: Value, result: Value) -> Value {

@@ -3,6 +3,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use super::protocol::LATEST_PROTOCOL_VERSION;
+
 pub const JAVAMGR_SERVER_NAME: &str = "javamgr";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +95,7 @@ pub async fn probe_javamgr_server(port: u16, timeout: Duration) -> PortProbeResu
         "id":1,
         "method":"initialize",
         "params":{
-            "protocolVersion":"2025-03-26",
+            "protocolVersion":LATEST_PROTOCOL_VERSION,
             "capabilities":{},
             "clientInfo":{"name":"javamgr-port-probe","version":"0.1.0"}
         }
@@ -112,9 +114,9 @@ pub async fn probe_javamgr_server(port: u16, timeout: Duration) -> PortProbeResu
     if !response.status().is_success() {
         return probe_failure(format!("HTTP {}", response.status()));
     }
-    let body = match response.text().await {
+    let body = match read_probe_body(response).await {
         Ok(body) => body,
-        Err(error) => return probe_failure(error.to_string()),
+        Err(error) => return probe_failure(error),
     };
     match extract_server_name(&body) {
         Some(name) if name == JAVAMGR_SERVER_NAME => PortProbeResult {
@@ -129,6 +131,24 @@ pub async fn probe_javamgr_server(port: u16, timeout: Duration) -> PortProbeResu
         },
         None => probe_failure("响应不含 MCP serverInfo（非 MCP 端点）".to_owned()),
     }
+}
+
+async fn read_probe_body(mut response: reqwest::Response) -> Result<String, String> {
+    const MAX_BODY_BYTES: usize = 1_048_576;
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_BODY_BYTES as u64)
+    {
+        return Err("响应体超过 1MiB，视为非 MCP 端点".to_owned());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
+        if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            return Err("响应体超过 1MiB，视为非 MCP 端点".to_owned());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|error| format!("MCP 探测响应不是 UTF-8：{error}"))
 }
 
 fn probe_failure(reason: String) -> PortProbeResult {
@@ -170,8 +190,12 @@ async fn command_output(
 ) -> Option<std::process::Output> {
     use tokio::process::Command;
 
-    let command = Command::new(program).args(args).output();
-    tokio::time::timeout(timeout, command).await.ok()?.ok()
+    let mut command = Command::new(program);
+    command.args(args).kill_on_drop(true);
+    tokio::time::timeout(timeout, command.output())
+        .await
+        .ok()?
+        .ok()
 }
 
 #[cfg(windows)]
@@ -214,4 +238,61 @@ fn parse_image_name(output: &str, pid: u32) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use tokio::process::Command;
+
+    #[tokio::test]
+    async fn command_timeout_kills_child_process() {
+        let temp = tempfile::tempdir().expect("command timeout temp dir");
+        let pid_file = temp.path().join("child.pid");
+        let escaped = pid_file.display().to_string().replace('\'', "''");
+        let script =
+            format!("Set-Content -LiteralPath '{escaped}' -Value $PID; Start-Sleep -Seconds 30");
+        let output = command_output(
+            "powershell",
+            &["-NoProfile", "-NonInteractive", "-Command", &script],
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(output.is_none(), "command should time out");
+        let pid: u32 = tokio::fs::read_to_string(&pid_file)
+            .await
+            .expect("child pid file")
+            .trim()
+            .parse()
+            .expect("numeric child pid");
+
+        let mut alive = true;
+        for _ in 0..30 {
+            alive = process_alive(pid).await;
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pid_text = pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid_text, "/T", "/F"])
+            .output()
+            .await;
+        assert!(!alive, "timed-out child process survived");
+    }
+
+    async fn process_alive(pid: u32) -> bool {
+        let filter = format!("PID eq {pid}");
+        let output = tokio::time::timeout(
+            Duration::from_secs(3),
+            Command::new("tasklist")
+                .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+                .output(),
+        )
+        .await
+        .expect("tasklist timeout")
+        .expect("tasklist output");
+        parse_image_name(&String::from_utf8_lossy(&output.stdout), pid).is_some()
+    }
 }
