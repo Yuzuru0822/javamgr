@@ -9,3 +9,4 @@ pub mod log;
 pub mod mcp;
 pub mod process;
 pub mod scanner;
+pub mod web;
