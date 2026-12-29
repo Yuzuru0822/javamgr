@@ -217,7 +217,10 @@ fn app_error_payload(name: &str, error: &AppError, arguments: &Value) -> Value {
                 .get("source")
                 .cloned()
                 .unwrap_or_else(|| json!("auto"));
-            payload["lines"] = json!([]);
+            payload["lines"] = arguments
+                .get("lines")
+                .cloned()
+                .unwrap_or_else(|| json!(200));
         }
         _ => {}
     }

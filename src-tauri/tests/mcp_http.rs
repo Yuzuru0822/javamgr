@@ -885,7 +885,25 @@ async fn tool_specific_err_context_is_preserved() {
     .expect("read error JSON");
     assert_eq!(
         read_payload,
-        json!({"error":"读取失败","source":"file","lines":[]})
+        json!({"error":"读取失败","source":"file","lines":50})
+    );
+
+    backend.fail_next(AppError {
+        code: IpcErrorCode::NotFound,
+        message: "默认读取失败".to_owned(),
+        details: None,
+    });
+    let read_default = call_tool(port, 183, "read_logs", json!({"project":"demo"})).await;
+    assert_eq!(read_default["result"]["isError"], true);
+    let read_default_payload: Value = serde_json::from_str(
+        read_default["result"]["content"][0]["text"]
+            .as_str()
+            .expect("default read error text"),
+    )
+    .expect("default read error JSON");
+    assert_eq!(
+        read_default_payload,
+        json!({"error":"默认读取失败","source":"auto","lines":200})
     );
     host.stop().await.expect("stop host");
 }
