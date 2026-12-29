@@ -488,7 +488,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &start_all, &stop_all, &quit])?;
 
-    let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
+    let icon = Image::new_owned(include_bytes!("../icons/tray.rgba").to_vec(), 32, 32);
 
     TrayIconBuilder::with_id(MAIN_TRAY)
         .icon(icon)
@@ -536,7 +536,7 @@ fn forward_events(app: AppHandle, state: Arc<AppState>) {
                                 (Some(port), _) => format!("Java 进程管理器（MCP :{port}）"),
                                 _ => "Java 进程管理器".to_owned(),
                             };
-                            let _ = tray.set_tooltip(tooltip);
+                            let _ = tray.set_tooltip(Some(tooltip));
                         }
                     }
                     if let Err(error) = app.emit(&event.channel, event.payload) {
