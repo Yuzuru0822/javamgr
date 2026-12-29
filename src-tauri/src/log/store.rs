@@ -124,7 +124,7 @@ impl LogStoreInner {
             }
         }
         for (run_id, mut files) in by_run {
-            files.sort_by(|left, right| right.rotation.sort_key().cmp(&left.rotation.sort_key()));
+            files.sort_by_key(|entry| std::cmp::Reverse(entry.rotation.sort_key()));
             let last_modified_ms = files.iter().map(|file| file.mtime_ms).max().unwrap_or(0);
             let size_bytes = files.iter().map(|file| file.size_bytes).sum();
             let active = self.is_active(project_id, &run_id);
