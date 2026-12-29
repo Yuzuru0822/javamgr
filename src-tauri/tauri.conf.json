@@ -36,6 +36,9 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "resources": {
+      "../out/renderer": "out/renderer"
+    },
     "windows": {
       "nsis": {
         "installMode": "currentUser",
