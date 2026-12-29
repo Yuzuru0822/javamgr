@@ -267,6 +267,69 @@ impl Spawner for ScriptedSpawner {
     }
 }
 
+struct ManualRun {
+    stdout: Option<tokio::io::DuplexStream>,
+    stderr: Option<tokio::io::DuplexStream>,
+    exit: Option<oneshot::Sender<ProcessExit>>,
+}
+
+#[derive(Default)]
+struct ManualSpawner {
+    runs: Mutex<Vec<ManualRun>>,
+}
+
+impl ManualSpawner {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    async fn emit(&self, run: usize, stdout: bool, bytes: &[u8], close: bool) {
+        let mut writer = {
+            let mut runs = self.runs.lock().unwrap();
+            let run = &mut runs[run];
+            if stdout {
+                run.stdout.take().expect("stdout writer")
+            } else {
+                run.stderr.take().expect("stderr writer")
+            }
+        };
+        writer.write_all(bytes).await.unwrap();
+        if !close {
+            let mut runs = self.runs.lock().unwrap();
+            if stdout {
+                runs[run].stdout = Some(writer);
+            } else {
+                runs[run].stderr = Some(writer);
+            }
+        }
+    }
+
+    fn finish(&self, run: usize) {
+        if let Some(exit) = self.runs.lock().unwrap()[run].exit.take() {
+            let _ = exit.send(ProcessExit { code: Some(0) });
+        }
+    }
+}
+
+#[async_trait]
+impl Spawner for ManualSpawner {
+    async fn spawn(&self, _request: SpawnRequest) -> io::Result<Box<dyn SpawnedProcess>> {
+        let (stdout, stdout_writer) = tokio::io::duplex(128);
+        let (stderr, stderr_writer) = tokio::io::duplex(128);
+        let (exit, receiver) = oneshot::channel();
+        self.runs.lock().unwrap().push(ManualRun {
+            stdout: Some(stdout_writer),
+            stderr: Some(stderr_writer),
+            exit: Some(exit),
+        });
+        Ok(Box::new(ScriptedProcess {
+            stdout: Some(Box::new(stdout)),
+            stderr: Some(Box::new(stderr)),
+            exit: receiver,
+        }))
+    }
+}
+
 struct Fixture {
     _root: TempDir,
     paths: AppPaths,
@@ -318,7 +381,7 @@ async fn fixture_with_mavens(projects: Vec<Project>, mavens: Vec<Maven>, running
     }
 }
 
-async fn fixture_with_spawner(projects: Vec<Project>, spawner: Arc<ScriptedSpawner>) -> Fixture {
+async fn fixture_with_spawner(projects: Vec<Project>, spawner: Arc<dyn Spawner>) -> Fixture {
     let root = TempDir::new().unwrap();
     let paths = AppPaths::new(root.path());
     write_seed(&paths.projects_file, &projects).await;
@@ -367,6 +430,38 @@ fn assert_code<T: std::fmt::Debug>(result: AppResult<T>, code: IpcErrorCode) -> 
     let error = result.expect_err("operation should fail");
     assert_eq!(error.code, code, "unexpected error: {error:?}");
     error
+}
+
+async fn stdout_history(state: &AppState, project_id: &str) -> Vec<String> {
+    state
+        .dispatch(
+            "logs:readHistory",
+            json!({"projectId":project_id,"lines":100,"source":"stdout"}),
+        )
+        .await
+        .map(|result| {
+            result["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| line.as_str().unwrap().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn wait_for_history_line(state: &AppState, project_id: &str, expected: &str) -> bool {
+    for _ in 0..200 {
+        if stdout_history(state, project_id)
+            .await
+            .iter()
+            .any(|line| line == expected)
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
 }
 
 #[test]
@@ -1067,6 +1162,16 @@ async fn maven_update_enforces_empty_local_repo_and_both_tri_state_fields() {
             .state
             .dispatch(
                 "maven:update",
+                json!({"id":"maven-1","homePath":r"D:\fake-maven","settingsPath":""}),
+            )
+            .await,
+        IpcErrorCode::ValidationError,
+    );
+    assert_code(
+        fixture
+            .state
+            .dispatch(
+                "maven:update",
                 json!({"id":"maven-1","homePath":r"D:\fake-maven","localRepoPath":""}),
             )
             .await,
@@ -1145,6 +1250,10 @@ async fn shutdown_reports_kill_failure_and_still_closes_config_store() {
         .await
         .expect_err("kill failure must be returned");
     assert!(error.message.contains("p-exit-fail") || error.message.contains("退出"));
+    assert_eq!(
+        error.details.as_ref().unwrap()["failed"],
+        json!(["p-exit-fail"])
+    );
     let write_after_shutdown = fixture
         .state
         .store()
@@ -1428,5 +1537,201 @@ async fn reidentified_file_run_restores_incremental_tailing() {
         }
     }
     assert!(received, "reidentified file route did not tail new content");
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_before_final_pipe_residual_does_not_lose_the_line() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("final.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-final", "Final", jar_path.to_string_lossy().as_ref());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    let started = fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-final"}))
+        .await
+        .unwrap();
+    assert_eq!(started["ok"], true);
+
+    // Force the process terminal transition before either pipe yields its final bytes.
+    spawner.finish(0);
+    for _ in 0..100 {
+        let projects = fixture
+            .state
+            .dispatch("projects:list", json!({}))
+            .await
+            .unwrap();
+        if projects[0]["status"] == "STOPPED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    spawner.emit(0, true, b"ERROR final-residual", true).await;
+    spawner.emit(0, false, b"", true).await;
+
+    assert!(
+        wait_for_history_line(&fixture.state, "p-final", "ERROR final-residual").await,
+        "final residual was lost: {:?}",
+        stdout_history(&fixture.state, "p-final").await
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn old_run_pipes_after_restart_cannot_write_nor_finish_new_run() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("restart.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-restart", "Restart", jar_path.to_string_lossy().as_ref());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    let started = fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-restart"}))
+        .await
+        .unwrap();
+    assert_eq!(started["ok"], true);
+
+    // Restart while run 1 still owns open pipes; run 2 becomes current before run 1 emits.
+    let restarted = fixture
+        .state
+        .dispatch("projects:restart", json!({"id":"p-restart"}))
+        .await
+        .unwrap();
+    assert_eq!(restarted["ok"], true);
+    spawner.emit(1, true, b"INFO new-boot\n", false).await;
+    spawner.emit(1, false, b"", true).await;
+    assert!(wait_for_history_line(&fixture.state, "p-restart", "INFO new-boot").await);
+
+    spawner.emit(0, true, b"INFO old-run-late\n", true).await;
+    spawner.emit(0, false, b"", true).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_old_eof = stdout_history(&fixture.state, "p-restart").await;
+    assert!(
+        !after_old_eof.iter().any(|line| line == "INFO old-run-late"),
+        "old run wrote into new writer: {after_old_eof:?}"
+    );
+
+    spawner
+        .emit(1, true, b"INFO new-after-old-eof\n", true)
+        .await;
+    assert!(
+        wait_for_history_line(&fixture.state, "p-restart", "INFO new-after-old-eof").await,
+        "old EOF finished the new run: {:?}",
+        stdout_history(&fixture.state, "p-restart").await
+    );
+    spawner.finish(0);
+    spawner.finish(1);
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn shutdown_returns_prepare_save_failure_and_still_closes_config_store() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let seeded = project("p-save-fail", "Save failure", r"D:\apps\save.jar");
+    let fixture = fixture(vec![seeded], true).await;
+    let _runs_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(0)
+        .open(&fixture.paths.runs_file)
+        .unwrap();
+
+    let error = fixture
+        .state
+        .shutdown()
+        .await
+        .expect_err("locked runs.json must make prepare_for_exit fail");
+    assert!(
+        error.message.contains("退出") || error.message.contains("runs.json"),
+        "unexpected prepare error: {error:?}"
+    );
+    let write_after_shutdown = fixture
+        .state
+        .store()
+        .set_settings(SettingsPatch {
+            close_to_tray: Some(false),
+            ..SettingsPatch::default()
+        })
+        .await;
+    assert!(
+        write_after_shutdown.is_err(),
+        "ConfigStore was not shut down"
+    );
+    fixture.state.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_fallback_closes_run_when_descendants_hold_pipes_open() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("fallback.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project(
+        "p-fallback",
+        "Fallback",
+        jar_path.to_string_lossy().as_ref(),
+    );
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-fallback"}))
+        .await
+        .unwrap();
+    spawner
+        .emit(0, true, b"INFO before-terminal\n", false)
+        .await;
+    assert!(wait_for_history_line(&fixture.state, "p-fallback", "INFO before-terminal").await);
+
+    spawner.finish(0);
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    spawner.emit(0, true, b"INFO after-fallback\n", true).await;
+    spawner.emit(0, false, b"", true).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let history = stdout_history(&fixture.state, "p-fallback").await;
+    assert!(history.iter().any(|line| line == "INFO before-terminal"));
+    assert!(
+        !history.iter().any(|line| line == "INFO after-fallback"),
+        "fallback did not close the run: {history:?}"
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unterminated_large_pipe_input_is_segmented_without_data_loss() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("large.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-large", "Large", jar_path.to_string_lossy().as_ref());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-large"}))
+        .await
+        .unwrap();
+    let input = vec![b'x'; 70 * 1024];
+    spawner.emit(0, true, &input, true).await;
+    spawner.emit(0, false, b"", true).await;
+
+    let mut history = Vec::new();
+    for _ in 0..200 {
+        history = stdout_history(&fixture.state, "p-large").await;
+        if history.iter().map(|line| line.len()).sum::<usize>() == input.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        history.iter().map(|line| line.len()).sum::<usize>(),
+        input.len()
+    );
+    assert!(history.len() >= 2, "large input was not segmented");
+    assert!(history.iter().all(|line| line.len() <= 64 * 1024));
+    spawner.finish(0);
     fixture.state.shutdown().await.unwrap();
 }

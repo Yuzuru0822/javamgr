@@ -2,10 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex, OnceLock, RwLock,
-    },
+    sync::{Arc, Mutex, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 
@@ -155,16 +152,29 @@ impl BuildTreeKiller for ProcessOpsTreeKiller {
     }
 }
 
+struct RunLogEntry {
+    run_id: String,
+    readers: usize,
+    terminal: bool,
+    fallback_scheduled: bool,
+}
+
+/// Serializes project log writers and tracks the generation of every pipe reader.
 struct ProcessLogBridge {
     store: Arc<ConfigStore>,
     process: OnceLock<ProcessManager>,
     logs: OnceLock<Arc<LogManager>>,
-    active_runs: Mutex<HashMap<String, String>>,
+    operation: Mutex<()>,
+    runs: Mutex<HashMap<String, RunLogEntry>>,
 }
 
 impl ProcessLogBridge {
-    fn handle_run_started(&self, event: &mut RunStartedEvent) {
-        let (Some(logs), Some(process)) = (self.logs.get(), self.process.get()) else {
+    fn handle_run_started(self: &Arc<Self>, event: &mut RunStartedEvent) {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(logs) = self.logs.get() else {
             return;
         };
         if let Err(error) = logs.start_run(&event.project_id, &event.run_id) {
@@ -174,10 +184,6 @@ impl ProcessLogBridge {
             );
             return;
         }
-        self.active_runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(event.project_id.clone(), event.run_id.clone());
 
         let mut pipes = Vec::new();
         if let Some(pipe) = event.stdout.take() {
@@ -186,36 +192,40 @@ impl ProcessLogBridge {
         if let Some(pipe) = event.stderr.take() {
             pipes.push(("stderr", pipe));
         }
-        let remaining = Arc::new(AtomicUsize::new(pipes.len()));
+        self.runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                event.project_id.clone(),
+                RunLogEntry {
+                    run_id: event.run_id.clone(),
+                    readers: pipes.len(),
+                    terminal: false,
+                    fallback_scheduled: false,
+                },
+            );
+        drop(_operation);
+
         for (stream_name, pipe) in pipes {
-            let logs = Arc::clone(logs);
-            let process = process.clone();
+            let bridge = Arc::clone(self);
             let project_id = event.project_id.clone();
             let run_id = event.run_id.clone();
-            let remaining = Arc::clone(&remaining);
             tokio::spawn(async move {
-                read_process_pipe(pipe, stream_name, &project_id, &run_id, &logs, &process).await;
-                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    logs.finish_stdout(&project_id);
-                }
+                read_process_pipe(pipe, stream_name, &project_id, &run_id, &bridge).await;
+                bridge.reader_finished(&project_id, &run_id);
             });
         }
     }
 
-    fn handle_status(&self, event: StatusChangedEvent) {
-        let Some(logs) = self.logs.get() else {
+    fn handle_status(self: &Arc<Self>, event: StatusChangedEvent) {
+        let Some(process) = self.process.get() else {
             return;
         };
         match event.status {
             RunStatus::Starting | RunStatus::Running => {
-                let Some(process) = self.process.get() else {
-                    return;
-                };
                 let Some(project) = self.store.project_snapshot(&event.project_id) else {
                     return;
                 };
-                // New runs (including stdout) are started by run_started_hook. This branch only
-                // restores file-tail routes whose pipes no longer exist after reidentification.
                 if project.log_file_path.is_none() {
                     return;
                 }
@@ -224,21 +234,34 @@ impl ProcessLogBridge {
                     .unwrap_or_else(|| {
                         format!("reidentified-{}", event.start_time.unwrap_or_default())
                     });
-                let unchanged = self
-                    .active_runs
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .get(&event.project_id)
-                    == Some(&run_id);
-                if unchanged {
+                // mark_running callbacks take this fast path and never recursively lock operation.
+                if self.has_run(&event.project_id, &run_id) {
                     return;
                 }
+                let _operation = self
+                    .operation
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if self.has_run(&event.project_id, &run_id) {
+                    return;
+                }
+                let Some(logs) = self.logs.get() else {
+                    return;
+                };
                 match logs.start_run(&event.project_id, &run_id) {
                     Ok(()) => {
-                        self.active_runs
+                        self.runs
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .insert(event.project_id, run_id);
+                            .insert(
+                                event.project_id,
+                                RunLogEntry {
+                                    run_id,
+                                    readers: 0,
+                                    terminal: false,
+                                    fallback_scheduled: false,
+                                },
+                            );
                     }
                     Err(error) => eprintln!(
                         "failed to restore file log route for {}: {error}",
@@ -247,57 +270,187 @@ impl ProcessLogBridge {
                 }
             }
             RunStatus::Stopped | RunStatus::AbnormalExit => {
-                self.active_runs
+                let Some(run_id) = process.current_run_id(&event.project_id) else {
+                    return;
+                };
+                let _operation = self
+                    .operation
                     .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&event.project_id);
-                if let Err(error) = logs.finish_run(&event.project_id) {
-                    eprintln!(
-                        "failed to finish log route for {}: {error}",
-                        event.project_id
-                    );
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut direct_finish = false;
+                let mut schedule_fallback = false;
+                {
+                    let mut runs = self
+                        .runs
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let Some(entry) = runs.get_mut(&event.project_id) else {
+                        return;
+                    };
+                    if entry.run_id != run_id {
+                        return;
+                    }
+                    entry.terminal = true;
+                    if entry.readers == 0 {
+                        runs.remove(&event.project_id);
+                        direct_finish = true;
+                    } else if !entry.fallback_scheduled {
+                        entry.fallback_scheduled = true;
+                        schedule_fallback = true;
+                    }
+                }
+                if direct_finish {
+                    self.finish_run(&event.project_id);
+                } else if schedule_fallback {
+                    self.schedule_fallback(event.project_id, run_id);
                 }
             }
         }
     }
+
+    fn has_run(&self, project_id: &str, run_id: &str) -> bool {
+        self.runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(project_id)
+            .is_some_and(|entry| entry.run_id == run_id)
+    }
+
+    fn reader_finished(&self, project_id: &str, run_id: &str) {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let terminal = {
+            let mut runs = self
+                .runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(entry) = runs.get_mut(project_id) else {
+                return;
+            };
+            if entry.run_id != run_id {
+                return;
+            }
+            entry.readers = entry.readers.saturating_sub(1);
+            if entry.readers > 0 {
+                return;
+            }
+            entry.terminal
+        };
+        let Some(logs) = self.logs.get() else {
+            return;
+        };
+        logs.finish_stdout(project_id);
+        if terminal {
+            let removed = self
+                .runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(project_id)
+                .is_some_and(|entry| entry.run_id == run_id);
+            if removed {
+                self.finish_run(project_id);
+            }
+        }
+    }
+
+    fn ingest_line(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        stream_name: &str,
+        line: &[u8],
+        marked_running: &mut bool,
+    ) {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (Some(logs), Some(process)) = (self.logs.get(), self.process.get()) else {
+            return;
+        };
+        if process.current_run_id(project_id).as_deref() != Some(run_id)
+            || !self.has_run(project_id, run_id)
+        {
+            return;
+        }
+        if !*marked_running && line.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            process.mark_running_for_run(project_id, run_id);
+            *marked_running = true;
+        }
+        if let Err(error) = logs.ingest_stdout(project_id, line) {
+            eprintln!("failed to ingest {stream_name} for {project_id}: {error}");
+        }
+    }
+
+    fn schedule_fallback(self: &Arc<Self>, project_id: String, run_id: String) {
+        let bridge = Arc::downgrade(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(bridge) = bridge.upgrade() else {
+                return;
+            };
+            bridge.finish_after_timeout(&project_id, &run_id);
+        });
+    }
+
+    fn finish_after_timeout(&self, project_id: &str, run_id: &str) {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let terminal = self
+            .runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(project_id)
+            .is_some_and(|entry| entry.run_id == run_id && entry.terminal);
+        if !terminal {
+            return;
+        }
+        if let Some(logs) = self.logs.get() {
+            logs.finish_stdout(project_id);
+        }
+        self.finish_run(project_id);
+    }
+
+    fn finish_run(&self, project_id: &str) {
+        if let Some(logs) = self.logs.get() {
+            if let Err(error) = logs.finish_run(project_id) {
+                eprintln!("failed to finish log route for {project_id}: {error}");
+            }
+        }
+    }
 }
+
+const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 
 async fn read_process_pipe(
     mut pipe: ProcessPipe,
     stream_name: &'static str,
     project_id: &str,
     run_id: &str,
-    logs: &LogManager,
-    process: &ProcessManager,
+    bridge: &ProcessLogBridge,
 ) {
     let mut pending = Vec::new();
     let mut buffer = [0_u8; 8192];
     let mut marked_running = false;
+    let mut segmented_line = false;
     loop {
         match tokio::io::AsyncReadExt::read(&mut pipe, &mut buffer).await {
             Ok(0) => break,
             Ok(read) => {
                 pending.extend_from_slice(&buffer[..read]);
-                let mut consumed = 0;
-                while let Some(relative_end) =
-                    pending[consumed..].iter().position(|byte| *byte == b'\n')
-                {
-                    let end = consumed + relative_end + 1;
-                    let line = pending[consumed..end].to_vec();
-                    ingest_process_line(
-                        logs,
-                        process,
-                        project_id,
-                        run_id,
-                        stream_name,
-                        &line,
-                        &mut marked_running,
-                    );
-                    consumed = end;
-                }
-                if consumed > 0 {
-                    pending.drain(..consumed);
-                }
+                drain_pending_lines(
+                    &mut pending,
+                    bridge,
+                    project_id,
+                    run_id,
+                    stream_name,
+                    &mut marked_running,
+                    &mut segmented_line,
+                );
             }
             Err(error) => {
                 eprintln!("failed to read {stream_name} for {project_id}: {error}");
@@ -306,12 +459,9 @@ async fn read_process_pipe(
         }
     }
     if !pending.is_empty() {
-        // LogManager has one decoder per project. Terminate this stream's EOF residual so it
-        // cannot join the other stream's residual before the shared finish_stdout call.
+        // Terminate this stream's EOF residual before the other stream can share the decoder.
         pending.push(b'\n');
-        ingest_process_line(
-            logs,
-            process,
+        bridge.ingest_line(
             project_id,
             run_id,
             stream_name,
@@ -321,21 +471,38 @@ async fn read_process_pipe(
     }
 }
 
-fn ingest_process_line(
-    logs: &LogManager,
-    process: &ProcessManager,
+fn drain_pending_lines(
+    pending: &mut Vec<u8>,
+    bridge: &ProcessLogBridge,
     project_id: &str,
     run_id: &str,
     stream_name: &str,
-    line: &[u8],
     marked_running: &mut bool,
+    segmented_line: &mut bool,
 ) {
-    if !*marked_running && line.iter().any(|byte| !byte.is_ascii_whitespace()) {
-        process.mark_running_for_run(project_id, run_id);
-        *marked_running = true;
-    }
-    if let Err(error) = logs.ingest_stdout(project_id, line) {
-        eprintln!("failed to ingest {stream_name} for {project_id}: {error}");
+    loop {
+        // A prior 64KiB segment was already terminated; consume the source line's own LF
+        // without manufacturing an additional blank log line.
+        if *segmented_line && pending.first() == Some(&b'\n') {
+            pending.remove(0);
+            *segmented_line = false;
+            continue;
+        }
+        let newline = pending.iter().position(|byte| *byte == b'\n');
+        if newline.is_some_and(|end| end < MAX_PENDING_LINE_BYTES) {
+            let end = newline.unwrap() + 1;
+            let line: Vec<u8> = pending.drain(..end).collect();
+            bridge.ingest_line(project_id, run_id, stream_name, &line, marked_running);
+            *segmented_line = false;
+            continue;
+        }
+        if pending.len() < MAX_PENDING_LINE_BYTES {
+            break;
+        }
+        let mut segment: Vec<u8> = pending.drain(..MAX_PENDING_LINE_BYTES).collect();
+        segment.push(b'\n');
+        bridge.ingest_line(project_id, run_id, stream_name, &segment, marked_running);
+        *segmented_line = true;
     }
 }
 
@@ -585,7 +752,8 @@ impl AppState {
             store: Arc::clone(&store),
             process: OnceLock::new(),
             logs: OnceLock::new(),
-            active_runs: Mutex::new(HashMap::new()),
+            operation: Mutex::new(()),
+            runs: Mutex::new(HashMap::new()),
         });
 
         let status_events = events.clone();
@@ -871,6 +1039,15 @@ impl AppState {
 
         let settings = self.store.settings_snapshot();
         let outcome = self.process.prepare_exit(settings.exit_policy).await;
+        if let Some(error) = outcome.prepare_error {
+            if first_error.is_none() {
+                first_error = Some(AppError {
+                    code: IpcErrorCode::Internal,
+                    message: format!("进程退出准备失败：{error}"),
+                    details: Some(serde_json::json!({"stage": "prepare_for_exit"})),
+                });
+            }
+        }
         if !outcome.failed.is_empty() && first_error.is_none() {
             first_error = Some(AppError {
                 code: IpcErrorCode::Internal,
