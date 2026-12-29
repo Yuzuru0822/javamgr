@@ -140,6 +140,7 @@ impl SpawnedProcess for FakeProcess {
 struct FakeSpawner {
     calls: Mutex<Vec<SpawnRequest>>,
     controls: Mutex<Vec<FakeControl>>,
+    auto_exit: Mutex<VecDeque<ProcessExit>>,
     next_pid: AtomicU32,
     operations: Arc<Mutex<Vec<String>>>,
 }
@@ -149,6 +150,7 @@ impl FakeSpawner {
         Self {
             calls: Mutex::new(Vec::new()),
             controls: Mutex::new(Vec::new()),
+            auto_exit: Mutex::new(VecDeque::new()),
             next_pid: AtomicU32::new(4000),
             operations,
         }
@@ -163,6 +165,13 @@ impl FakeSpawner {
         sender.send(ProcessExit { code }).unwrap();
     }
 
+    fn push_auto_exit(&self, code: Option<i32>) {
+        self.auto_exit
+            .lock()
+            .unwrap()
+            .push_back(ProcessExit { code });
+    }
+
     fn pid(&self, index: usize) -> u32 {
         self.controls.lock().unwrap()[index].pid
     }
@@ -175,10 +184,16 @@ impl Spawner for FakeSpawner {
         self.operations.lock().unwrap().push(format!("spawn:{pid}"));
         self.calls.lock().unwrap().push(request);
         let (tx, rx) = oneshot::channel();
-        self.controls.lock().unwrap().push(FakeControl {
-            pid,
-            exit: Some(tx),
-        });
+        let exit = if let Some(exit) = self.auto_exit.lock().unwrap().pop_front() {
+            tx.send(exit).unwrap();
+            None
+        } else {
+            Some(tx)
+        };
+        self.controls
+            .lock()
+            .unwrap()
+            .push(FakeControl { pid, exit });
         Ok(Box::new(FakeProcess { pid, exit: rx }))
     }
 }
@@ -189,6 +204,7 @@ struct FakeOps {
     presences: Mutex<HashMap<u32, ProcessPresence>>,
     snapshots: Mutex<HashMap<u32, ProcessSnapshot>>,
     query_timeout: AtomicBool,
+    kill_delay: Mutex<Duration>,
     operations: Arc<Mutex<Vec<String>>>,
 }
 
@@ -200,6 +216,7 @@ impl FakeOps {
             presences: Mutex::new(HashMap::new()),
             snapshots: Mutex::new(HashMap::new()),
             query_timeout: AtomicBool::new(false),
+            kill_delay: Mutex::new(Duration::ZERO),
             operations,
         }
     }
@@ -210,6 +227,10 @@ impl FakeOps {
 
     fn push_kill_result(&self, result: KillResult) {
         self.kill_results.lock().unwrap().push_back(result);
+    }
+
+    fn set_kill_delay(&self, delay: Duration) {
+        *self.kill_delay.lock().unwrap() = delay;
     }
 
     fn set_presence(&self, pid: u32, value: ProcessPresence) {
@@ -255,7 +276,8 @@ impl ProcessOps for FakeOps {
     async fn kill_tree(&self, pid: u32, _timeout: Duration) -> KillResult {
         self.operations.lock().unwrap().push(format!("kill:{pid}"));
         self.killed.lock().unwrap().push(pid);
-        self.kill_results
+        let result = self
+            .kill_results
             .lock()
             .unwrap()
             .pop_front()
@@ -263,7 +285,12 @@ impl ProcessOps for FakeOps {
                 ok: true,
                 duration_ms: 1,
                 ..KillResult::default()
-            })
+            });
+        let delay = *self.kill_delay.lock().unwrap();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        result
     }
 }
 
@@ -317,6 +344,11 @@ impl Harness {
 
     fn jar(&self) -> PathBuf {
         self.base.join("app.jar")
+    }
+
+    fn mark_current_running(&self) {
+        let run_id = self.manager.current_run_id(&self.project_id).unwrap();
+        assert!(self.manager.mark_running_for_run(&self.project_id, &run_id));
     }
 
     async fn add_project(&self, id: &str, jar: PathBuf) {
@@ -440,7 +472,7 @@ async fn spawn_contract_preserves_argument_order_cwd_environment_and_run_id() {
 async fn running_start_is_idempotent_and_mark_running_cancels_grace() {
     let harness = Harness::new();
     harness.manager.start_project(&harness.project_id).await;
-    harness.manager.mark_running(&harness.project_id);
+    harness.mark_current_running();
     let pid = harness.spawner.pid(0);
 
     let again = harness.manager.start_project(&harness.project_id).await;
@@ -472,7 +504,7 @@ async fn grace_fallback_marks_starting_process_running() {
 async fn restart_holds_project_slot_and_ignores_stale_run_exit() {
     let harness = Harness::new();
     harness.manager.start_project(&harness.project_id).await;
-    harness.manager.mark_running(&harness.project_id);
+    harness.mark_current_running();
     let old_pid = harness.spawner.pid(0);
     let old_run_id = harness.manager.current_run_id(&harness.project_id).unwrap();
 
@@ -519,7 +551,7 @@ async fn restart_holds_project_slot_and_ignores_stale_run_exit() {
 async fn restart_does_not_spawn_when_stop_fails() {
     let harness = Harness::new();
     harness.manager.start_project(&harness.project_id).await;
-    harness.manager.mark_running(&harness.project_id);
+    harness.mark_current_running();
     harness.ops.push_kill_result(KillResult {
         ok: false,
         duration_ms: 8,
@@ -892,5 +924,314 @@ async fn windows_query_timeout_is_unknown_not_death() {
 async fn windows_java_name_matching_is_case_insensitive_and_exe_tolerant() {
     assert!(java_mgr::process::matches_java_name("JAVA.EXE"));
     assert!(java_mgr::process::matches_java_name("javaw"));
+    assert!(java_mgr::process::matches_java_name("javac"));
+    assert!(java_mgr::process::matches_java_name("javafoo"));
     assert!(!java_mgr::process::matches_java_name("notepad.exe"));
+}
+
+#[tokio::test]
+async fn exit_kill_failure_preserves_active_state_and_run_for_retry() {
+    let harness = Harness::new();
+    harness.manager.start_project(&harness.project_id).await;
+    let run_id = harness.manager.current_run_id(&harness.project_id).unwrap();
+    harness.ops.push_kill_result(KillResult {
+        ok: false,
+        duration_ms: 8,
+        error: Some("termination denied".to_owned()),
+        ..KillResult::default()
+    });
+
+    assert_eq!(harness.manager.kill_all_for_exit().await.len(), 1);
+
+    let state = harness
+        .manager
+        .get_runtime_state(&harness.project_id)
+        .unwrap();
+    assert_eq!(state.status, RunStatus::Starting);
+    assert!(state.note.unwrap().contains("退出时终止失败"));
+    assert_eq!(
+        harness
+            .manager
+            .registry()
+            .get_record(&harness.project_id)
+            .await
+            .unwrap()
+            .run_id
+            .as_deref(),
+        Some(run_id.as_str())
+    );
+
+    harness.ops.push_kill_result(KillResult {
+        ok: true,
+        duration_ms: 1,
+        ..KillResult::default()
+    });
+    assert_eq!(harness.manager.kill_all_for_exit().await.len(), 1);
+    assert_eq!(harness.ops.killed().len(), 2);
+    assert_eq!(
+        harness
+            .manager
+            .get_runtime_state(&harness.project_id)
+            .unwrap()
+            .status,
+        RunStatus::Stopped
+    );
+    assert!(harness
+        .manager
+        .registry()
+        .get_record(&harness.project_id)
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn unreadable_start_time_is_unknown_not_pid_reuse() {
+    let harness = Harness::new();
+    let start_time = now_ms();
+    harness
+        .manager
+        .registry()
+        .upsert(RunRecord {
+            project_id: harness.project_id.clone(),
+            pid: 5252,
+            start_time,
+            log_source: LogSource::Stdout,
+            run_id: Some("unknown-start-run".to_owned()),
+        })
+        .await
+        .unwrap();
+    harness.ops.set_presence(5252, ProcessPresence::Alive);
+    harness.ops.set_snapshot(
+        5252,
+        ProcessSnapshot {
+            name: "java".to_owned(),
+            start_time_ms: None,
+        },
+    );
+
+    harness.manager.initialize().await.unwrap();
+
+    let state = harness
+        .manager
+        .get_runtime_state(&harness.project_id)
+        .unwrap();
+    assert_eq!(state.status, RunStatus::Running);
+    assert!(state.note.unwrap().contains("未完全验证"));
+    assert!(
+        harness
+            .manager
+            .registry()
+            .is_in_pool(&harness.project_id)
+            .await
+    );
+    harness.manager.prepare_for_exit().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_poll_cannot_remove_a_newer_run_record() {
+    let harness = Harness::new();
+    let registry = harness.manager.registry();
+    let old = RunRecord {
+        project_id: harness.project_id.clone(),
+        pid: 6001,
+        start_time: now_ms(),
+        log_source: LogSource::Stdout,
+        run_id: Some("old-run".to_owned()),
+    };
+    let new = RunRecord {
+        pid: 6002,
+        run_id: Some("new-run".to_owned()),
+        ..old.clone()
+    };
+    registry.upsert(old.clone()).await.unwrap();
+    registry.add_to_pool(old).await;
+    registry.upsert(new).await.unwrap();
+    harness.ops.set_presence(6001, ProcessPresence::Dead);
+
+    let deaths = registry.poll_once(harness.ops.as_ref()).await.unwrap();
+
+    assert_eq!(deaths.len(), 1);
+    assert_eq!(deaths[0].record.run_id.as_deref(), Some("old-run"));
+    assert_eq!(
+        registry
+            .get_record(&harness.project_id)
+            .await
+            .unwrap()
+            .run_id
+            .as_deref(),
+        Some("new-run")
+    );
+    assert!(!registry.is_in_pool(&harness.project_id).await);
+}
+
+#[tokio::test]
+async fn exit_kill_serializes_with_restart_and_blocks_later_start() {
+    let harness = Harness::new();
+    harness.manager.start_project(&harness.project_id).await;
+    harness.ops.set_kill_delay(Duration::from_millis(100));
+
+    let restart_manager = harness.manager.clone();
+    let restart_id = harness.project_id.clone();
+    let restart =
+        tokio::spawn(async move { restart_manager.restart_project(&restart_id, None).await });
+    for _ in 0..100 {
+        if !harness.ops.killed().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(harness.ops.killed().len(), 1);
+
+    let exit_manager = harness.manager.clone();
+    let exit = tokio::spawn(async move { exit_manager.kill_all_for_exit().await });
+    let restarted = restart.await.unwrap();
+    exit.await.unwrap();
+
+    assert!(!restarted.ok);
+    assert!(restarted.error.unwrap().contains("退出"));
+    assert_eq!(harness.ops.killed().len(), 1);
+    assert_eq!(harness.spawner.calls().len(), 1);
+    assert_eq!(
+        harness
+            .manager
+            .get_runtime_state(&harness.project_id)
+            .unwrap()
+            .status,
+        RunStatus::Stopped
+    );
+
+    let late_start = harness.manager.start_project(&harness.project_id).await;
+    assert!(!late_start.ok);
+    assert!(late_start.error.unwrap().contains("退出"));
+    assert_eq!(harness.spawner.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn windows_descendant_kill_failure_is_degraded() {
+    let runner = Arc::new(FakeRunner::new(vec![output(
+        "WALK=OK\r\nTREE=4243,4242\r\nCHILD=ERR\r\nMAIN=OK\r\n",
+    )]));
+    let probe = Arc::new(SequenceProbe {
+        values: Mutex::new(VecDeque::new()),
+    });
+    let ops = WindowsProcessOps::with_dependencies(runner.clone(), probe, Arc::new(NoopSleep));
+
+    let result = ops.kill_tree(4242, Duration::from_millis(8_000)).await;
+
+    assert!(result.ok);
+    assert!(result.degraded);
+    assert!(result.degraded_reason.unwrap().contains("后代"));
+    let calls = runner.calls();
+    let script = calls[0].args.last().unwrap();
+    assert!(script.contains("$childFailed = $true"));
+    assert!(script.contains("CHILD="));
+}
+
+#[tokio::test]
+async fn mark_running_for_run_rejects_a_stale_run_id() {
+    let harness = Harness::new();
+    harness.manager.start_project(&harness.project_id).await;
+    let old_run = harness.manager.current_run_id(&harness.project_id).unwrap();
+    harness
+        .manager
+        .restart_project(&harness.project_id, None)
+        .await;
+    let new_run = harness.manager.current_run_id(&harness.project_id).unwrap();
+    assert_ne!(old_run, new_run);
+
+    assert!(!harness
+        .manager
+        .mark_running_for_run(&harness.project_id, &old_run));
+    assert_eq!(
+        harness
+            .manager
+            .get_runtime_state(&harness.project_id)
+            .unwrap()
+            .status,
+        RunStatus::Starting
+    );
+
+    assert!(harness
+        .manager
+        .mark_running_for_run(&harness.project_id, &new_run));
+    assert_eq!(
+        harness
+            .manager
+            .get_runtime_state(&harness.project_id)
+            .unwrap()
+            .status,
+        RunStatus::Running
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn command_runner_timeout_bounds_reap_and_pipe_collection() {
+    let runner = java_mgr::process::TokioCommandRunner::new();
+    let started = std::time::Instant::now();
+
+    let result = runner
+        .run(CommandRequest {
+            program: "cmd.exe".to_owned(),
+            args: vec![
+                "/c".to_owned(),
+                "powershell".to_owned(),
+                "-NoProfile".to_owned(),
+                "-Command".to_owned(),
+                "Start-Sleep -Seconds 3".to_owned(),
+            ],
+            timeout: Duration::from_millis(500),
+        })
+        .await;
+
+    assert!(result.timed_out);
+    assert!(
+        started.elapsed() < Duration::from_millis(1_800),
+        "helper cleanup exceeded its hard cap: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn non_missing_runs_read_error_is_returned_not_treated_as_empty() {
+    let harness = Harness::new();
+    let runs_as_directory = harness.base.join("runs-as-directory");
+    std::fs::create_dir(&runs_as_directory).unwrap();
+    let registry = Arc::new(java_mgr::process::PidRegistry::new(&runs_as_directory));
+
+    let read_result = registry.reidentify(harness.ops.as_ref()).await;
+    assert!(read_result.is_err());
+
+    let save_error = registry
+        .upsert(RunRecord {
+            project_id: harness.project_id.clone(),
+            pid: 7001,
+            start_time: now_ms(),
+            log_source: LogSource::Stdout,
+            run_id: Some("run".to_owned()),
+        })
+        .await
+        .expect_err("saving over a directory must fail");
+    assert!(matches!(
+        save_error.kind(),
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Other
+    ));
+}
+
+#[tokio::test]
+async fn start_result_uses_latest_runtime_status() {
+    let harness = Harness::new();
+    harness.spawner.push_auto_exit(Some(0));
+
+    let result = harness.manager.start_project(&harness.project_id).await;
+
+    assert!(result.ok);
+    assert_eq!(result.status, Some(RunStatus::Stopped));
+    assert_eq!(
+        result.status,
+        harness
+            .manager
+            .get_runtime_state(&harness.project_id)
+            .map(|state| state.status)
+    );
 }

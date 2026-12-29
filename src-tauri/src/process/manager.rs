@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -90,6 +90,7 @@ struct ManagerInner {
     runtime: Mutex<BTreeMap<String, RuntimeEntry>>,
     project_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     generation: AtomicU64,
+    exit_initiated: AtomicBool,
     options: ProcessManagerOptions,
     polling: AsyncMutex<Option<PollingTask>>,
 }
@@ -133,7 +134,18 @@ impl ManagerInner {
         });
     }
 
+    fn report_registry_error(&self, operation: &str, project_id: &str, error: &io::Error) {
+        eprintln!(
+            "[process-registry] operation={operation} projectId={project_id} path={} kind={:?} error={error}",
+            self.registry.runs_file().display(),
+            error.kind()
+        );
+    }
+
     async fn do_start(self: &Arc<Self>, project_id: &str) -> OpResult {
+        if self.exit_initiated.load(Ordering::SeqCst) {
+            return failure("应用退出已开始，拒绝新的启动请求".to_owned());
+        }
         let Some(project) = self.catalog.get_project(project_id).await else {
             return failure(format!("项目不存在：{project_id}"));
         };
@@ -260,7 +272,7 @@ impl ManagerInner {
 
         // Persistence failure is non-fatal: listeners are already attached and the detached
         // process remains observable for this manager's lifetime.
-        let _ = self
+        if let Err(error) = self
             .registry
             .upsert(RunRecord {
                 project_id: project_id.to_owned(),
@@ -269,7 +281,10 @@ impl ManagerInner {
                 log_source,
                 run_id: Some(run_id),
             })
-            .await;
+            .await
+        {
+            self.report_registry_error("upsert-after-start", project_id, &error);
+        }
 
         // A very short-lived child can finish while upsert awaits the registry lock. Re-check
         // so that a late upsert cannot resurrect a record already removed by its exit event.
@@ -283,14 +298,24 @@ impl ManagerInner {
                     && matches!(entry.status, RunStatus::Stopped | RunStatus::AbnormalExit)
             });
         if finished {
-            let _ = self.registry.remove(project_id).await;
+            if let Err(error) = self.registry.remove(project_id).await {
+                self.report_registry_error("remove", project_id, &error);
+            }
         }
 
         self.broadcast(project_id);
+        let latest_status = self
+            .runtime
+            .lock()
+            .unwrap()
+            .get(project_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| entry.status)
+            .unwrap_or(RunStatus::Starting);
         OpResult {
             ok: true,
             pid: Some(pid),
-            status: Some(RunStatus::Starting),
+            status: Some(latest_status),
             duration_ms: None,
             error: None,
             note: None,
@@ -333,7 +358,9 @@ impl ManagerInner {
             true
         };
         if changed {
-            let _ = self.registry.remove(project_id).await;
+            if let Err(error) = self.registry.remove(project_id).await {
+                self.report_registry_error("remove", project_id, &error);
+            }
             self.broadcast(project_id);
         }
     }
@@ -349,7 +376,9 @@ impl ManagerInner {
             return stopped_idempotently();
         }
         let Some(pid) = snapshot.pid else {
-            self.registry.remove(project_id).await.ok();
+            if let Err(error) = self.registry.remove(project_id).await {
+                self.report_registry_error("remove-without-pid", project_id, &error);
+            }
             return stopped_idempotently();
         };
 
@@ -396,7 +425,9 @@ impl ManagerInner {
                 }
             }
         }
-        let _ = self.registry.remove(project_id).await;
+        if let Err(error) = self.registry.remove(project_id).await {
+            self.report_registry_error("remove", project_id, &error);
+        }
         self.broadcast(project_id);
         OpResult {
             ok: true,
@@ -479,6 +510,7 @@ impl ProcessManager {
                 runtime: Mutex::new(BTreeMap::new()),
                 project_locks: Mutex::new(BTreeMap::new()),
                 generation: AtomicU64::new(0),
+                exit_initiated: AtomicBool::new(false),
                 options,
                 polling: AsyncMutex::new(None),
             }),
@@ -579,8 +611,9 @@ impl ProcessManager {
                         .clamp(5, 10);
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(u64::from(seconds))) => {
-                            if let Ok(deaths) = inner.registry.poll_once(inner.ops.as_ref()).await {
-                                inner.apply_polled_deaths(deaths).await;
+                            match inner.registry.poll_once(inner.ops.as_ref()).await {
+                                Ok(deaths) => inner.apply_polled_deaths(deaths).await,
+                                Err(error) => inner.report_registry_error("poll", "*", &error),
                             }
                         }
                         _ = stopped.changed() => break,
@@ -602,14 +635,16 @@ impl ProcessManager {
         Ok(())
     }
 
-    pub fn mark_running(&self, project_id: &str) {
+    /// Promote only the currently registered generation. A log line from an older run must
+    /// never mark a replacement process as RUNNING.
+    pub fn mark_running_for_run(&self, project_id: &str, run_id: &str) -> bool {
         let changed = {
             let mut runtime = self.inner.runtime.lock().unwrap();
             let Some(entry) = runtime.get_mut(project_id) else {
-                return;
+                return false;
             };
-            if entry.status != RunStatus::Starting {
-                return;
+            if entry.status != RunStatus::Starting || entry.run_id.as_deref() != Some(run_id) {
+                return false;
             }
             entry.status = RunStatus::Running;
             true
@@ -617,6 +652,7 @@ impl ProcessManager {
         if changed {
             self.inner.broadcast(project_id);
         }
+        changed
     }
 
     pub async fn start_project(&self, project_id: &str) -> OpResult {
@@ -697,62 +733,94 @@ impl ProcessManager {
     }
 
     pub async fn kill_all_for_exit(&self) -> Vec<String> {
-        let targets: Vec<_> = self
+        self.inner.exit_initiated.store(true, Ordering::SeqCst);
+        let mut project_ids: std::collections::BTreeSet<String> = self
             .inner
-            .runtime
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, entry)| {
-                matches!(entry.status, RunStatus::Running | RunStatus::Starting)
-                    && entry.pid.is_some()
-            })
-            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .catalog
+            .list_projects()
+            .await
+            .into_iter()
+            .map(|project| project.id)
             .collect();
-        let ids = targets.iter().map(|(id, _)| id.clone()).collect();
+        project_ids.extend(self.inner.runtime.lock().unwrap().keys().cloned());
+
         let mut tasks = JoinSet::new();
-        for (project_id, snapshot) in targets {
+        for project_id in project_ids {
             let inner = self.inner.clone();
             tasks.spawn(async move {
+                let lock = inner.project_lock(&project_id);
+                let _guard = lock.lock().await;
+                let snapshot = inner.runtime.lock().unwrap().get(&project_id).cloned();
+                let snapshot = snapshot.filter(|entry| {
+                    matches!(entry.status, RunStatus::Running | RunStatus::Starting)
+                        && entry.pid.is_some()
+                })?;
+
                 let kill = inner
                     .ops
                     .kill_tree(snapshot.pid.unwrap(), inner.options.stop_timeout)
                     .await;
-                let note = if kill.ok {
-                    kill.degraded.then(|| {
-                        kill.degraded_reason
-                            .unwrap_or_else(|| "WMI 子进程枚举不可用，仅终止主进程".to_owned())
-                    })
-                } else {
-                    Some(format!(
-                        "退出时终止失败：{}",
-                        kill.error.unwrap_or_else(|| "未知错误".to_owned())
-                    ))
-                };
+                if !kill.ok {
+                    let current = {
+                        let mut runtime = inner.runtime.lock().unwrap();
+                        let Some(entry) = runtime.get_mut(&project_id) else {
+                            return Some(project_id);
+                        };
+                        if entry.generation == snapshot.generation {
+                            entry.note = Some(format!(
+                                "退出时终止失败：{}",
+                                kill.error.unwrap_or_else(|| "未知错误".to_owned())
+                            ));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current {
+                        inner.broadcast(&project_id);
+                    }
+                    return Some(project_id);
+                }
+
+                let note = kill.degraded.then(|| {
+                    kill.degraded_reason
+                        .unwrap_or_else(|| "WMI 子进程枚举不可用，仅终止主进程".to_owned())
+                });
                 let current = {
                     let mut runtime = inner.runtime.lock().unwrap();
                     let Some(entry) = runtime.get_mut(&project_id) else {
-                        return;
+                        return Some(project_id);
                     };
-                    if entry.generation != snapshot.generation {
-                        return;
+                    if entry.generation == snapshot.generation {
+                        entry.status = RunStatus::Stopped;
+                        entry.exit_code = None;
+                        entry.note = note;
+                        true
+                    } else {
+                        false
                     }
-                    entry.status = RunStatus::Stopped;
-                    entry.exit_code = None;
-                    entry.note = note;
-                    true
                 };
                 if current {
-                    let _ = inner.registry.remove(&project_id).await;
+                    if let Err(error) = inner.registry.remove(&project_id).await {
+                        inner.report_registry_error("remove-after-exit-kill", &project_id, &error);
+                    }
                     inner.broadcast(&project_id);
                 }
+                Some(project_id)
             });
         }
-        while tasks.join_next().await.is_some() {}
-        ids
+        let mut attempted = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            if let Ok(Some(project_id)) = result {
+                attempted.push(project_id);
+            }
+        }
+        attempted.sort();
+        attempted
     }
 
     pub async fn prepare_for_exit(&self) -> io::Result<()> {
+        self.inner.exit_initiated.store(true, Ordering::SeqCst);
         self.inner.stop_polling().await;
         self.inner.registry.save().await
     }
@@ -777,7 +845,10 @@ impl ProcessManager {
         } else {
             Vec::new()
         };
-        let _ = self.prepare_for_exit().await;
+        if let Err(error) = self.prepare_for_exit().await {
+            self.inner
+                .report_registry_error("save-before-exit", "*", &error);
+        }
         ExitOutcome {
             policy,
             attempted: attempted.len(),

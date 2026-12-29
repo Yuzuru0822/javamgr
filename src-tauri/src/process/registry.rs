@@ -58,10 +58,32 @@ impl PidRegistry {
         &self.runs_file
     }
 
-    pub async fn load(&self) -> Vec<RunRecord> {
-        let parsed = match tokio::fs::read(&self.runs_file).await {
-            Ok(raw) => serde_json::from_slice::<Vec<RunRecord>>(&raw).unwrap_or_default(),
-            Err(_) => Vec::new(),
+    pub async fn load(&self) -> io::Result<Vec<RunRecord>> {
+        let raw = match tokio::fs::read(&self.runs_file).await {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "读取 runs.json 失败（{}）：{error}",
+                        self.runs_file.display()
+                    ),
+                ));
+            }
+        };
+        let parsed = if raw.is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_slice::<Vec<RunRecord>>(&raw).map_err(|error| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "解析 runs.json 失败（{}）：{error}",
+                        self.runs_file.display()
+                    ),
+                )
+            })?
         };
         let mut state = self.state.lock().await;
         state.records = parsed
@@ -69,7 +91,7 @@ impl PidRegistry {
             .cloned()
             .map(|record| (record.project_id.clone(), record))
             .collect();
-        parsed
+        Ok(parsed)
     }
 
     pub async fn save(&self) -> io::Result<()> {
@@ -151,7 +173,7 @@ impl PidRegistry {
         self: &std::sync::Arc<Self>,
         ops: &dyn ProcessOps,
     ) -> io::Result<Vec<ReidentifiedRun>> {
-        let records = self.load().await;
+        let records = self.load().await?;
         let mut results = Vec::with_capacity(records.len());
         let mut survivors = Vec::new();
         let mut screens = HashMap::new();
@@ -249,11 +271,34 @@ impl PidRegistry {
 
         if !deaths.is_empty() {
             let mut state = self.state.lock().await;
+            let mut dirty = false;
             for death in &deaths {
+                let pool_matches =
+                    state
+                        .pool
+                        .get(&death.record.project_id)
+                        .is_some_and(|current| {
+                            current.run_id.as_deref() == death.record.run_id.as_deref()
+                        });
+                if !pool_matches {
+                    continue;
+                }
                 state.pool.remove(&death.record.project_id);
-                state.records.remove(&death.record.project_id);
+                let record_matches =
+                    state
+                        .records
+                        .get(&death.record.project_id)
+                        .is_some_and(|current| {
+                            current.run_id.as_deref() == death.record.run_id.as_deref()
+                        });
+                if record_matches {
+                    state.records.remove(&death.record.project_id);
+                    dirty = true;
+                }
             }
-            self.save_locked(&state).await?;
+            if dirty {
+                self.save_locked(&state).await?;
+            }
         }
         Ok(deaths)
     }
@@ -265,10 +310,13 @@ fn verdict(
     snapshot: Option<&ProcessSnapshot>,
 ) -> (ProcessPresence, Option<DeathReason>) {
     if let Some(snapshot) = snapshot {
-        let same_start = snapshot
-            .start_time_ms
-            .is_some_and(|actual| actual.abs_diff(record.start_time) <= START_TIME_TOLERANCE_MS);
-        if matches_java_name(&snapshot.name) && same_start {
+        if !matches_java_name(&snapshot.name) {
+            return (ProcessPresence::Dead, Some(DeathReason::PidReused));
+        }
+        let Some(actual_start) = snapshot.start_time_ms else {
+            return (ProcessPresence::Unknown, None);
+        };
+        if actual_start.abs_diff(record.start_time) <= START_TIME_TOLERANCE_MS {
             return (ProcessPresence::Alive, None);
         }
         return (ProcessPresence::Dead, Some(DeathReason::PidReused));

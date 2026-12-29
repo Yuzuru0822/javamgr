@@ -16,6 +16,8 @@ pub const PS_DEGRADED_CAP_MS: u64 = 2_000;
 pub const PS_QUERY_TIMEOUT_MS: u64 = 2_500;
 const CIM_OP_TIMEOUT_SEC: u32 = 1;
 const WALK_MAX_DEPTH: u32 = 8;
+/// Shared post-timeout budget for reaping the helper and collecting both pipes.
+const COMMAND_CLEANUP_CAP: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandRequest {
@@ -112,14 +114,14 @@ impl CommandRunner for TokioCommandRunner {
                 };
             }
         };
-        let stdout = child.stdout.take().map(|mut pipe| {
+        let mut stdout = child.stdout.take().map(|mut pipe| {
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 let _ = pipe.read_to_end(&mut bytes).await;
                 bytes
             })
         });
-        let stderr = child.stderr.take().map(|mut pipe| {
+        let mut stderr = child.stderr.take().map(|mut pipe| {
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 let _ = pipe.read_to_end(&mut bytes).await;
@@ -142,22 +144,42 @@ impl CommandRunner for TokioCommandRunner {
             Err(_) => {
                 // This kills only the bounded PowerShell helper, never a managed Java tree.
                 let _ = child.start_kill();
-                let _ = child.wait().await;
                 None
             }
         };
-        let stdout = match stdout {
-            Some(task) => String::from_utf8_lossy(&task.await.unwrap_or_default()).into_owned(),
-            None => String::new(),
+        let collect = async {
+            if timed_out {
+                let _ = child.wait().await;
+            }
+            let stdout = match &mut stdout {
+                Some(task) => String::from_utf8_lossy(&task.await.unwrap_or_default()).into_owned(),
+                None => String::new(),
+            };
+            let stderr = match &mut stderr {
+                Some(task) => String::from_utf8_lossy(&task.await.unwrap_or_default()).into_owned(),
+                None => String::new(),
+            };
+            (stdout, stderr)
         };
-        let stderr = match stderr {
-            Some(task) => String::from_utf8_lossy(&task.await.unwrap_or_default()).into_owned(),
-            None => String::new(),
+        let collected = tokio::time::timeout(COMMAND_CLEANUP_CAP, collect).await;
+        let Ok((stdout_text, stderr_text)) = collected else {
+            if let Some(task) = stdout {
+                task.abort();
+            }
+            if let Some(task) = stderr {
+                task.abort();
+            }
+            return CommandOutput {
+                code: None,
+                stdout: String::new(),
+                stderr: "PowerShell helper reap/output collection exceeded 250ms".to_owned(),
+                timed_out: true,
+            };
         };
         CommandOutput {
             code,
-            stdout,
-            stderr,
+            stdout: stdout_text,
+            stderr: stderr_text,
             timed_out,
         }
     }
@@ -298,10 +320,14 @@ impl ProcessOps for WindowsProcessOps {
                 }
             }
         } else {
-            let (walk_ok, main_ok) = parse_kill_markers(&first.stdout);
+            let (walk_ok, main_ok, children_ok) = parse_kill_markers(&first.stdout);
             if walk_ok == Some(false) {
                 degraded = true;
                 degraded_reason = Some("WMI 子进程枚举不可用，仅终止主进程".to_owned());
+            }
+            if children_ok == Some(false) {
+                degraded = true;
+                degraded_reason = Some("部分后代进程终止失败，可能仍有后代残留".to_owned());
             }
             if main_ok == Some(false) {
                 last_error = Some("Stop-Process 无法终止主进程（权限不足或受保护进程）".to_owned());
@@ -402,13 +428,15 @@ fn build_tree_kill_script(main_pid: u32, walk_budget_ms: u64) -> String {
         "  $depth++".to_owned(),
         "}".to_owned(),
         "if ($queue.Count -gt 0) { $walkFailed = $true }".to_owned(),
-        "foreach ($c in @($all | Where-Object { $_ -ne $main })) { try { Stop-Process -Id $c -Force -ErrorAction Stop } catch { } }".to_owned(),
+        "$childFailed = $false".to_owned(),
+        "foreach ($c in @($all | Where-Object { $_ -ne $main })) { try { Stop-Process -Id $c -Force -ErrorAction Stop } catch { $childFailed = $true } }".to_owned(),
         "$mainStatus = 'OK'".to_owned(),
         "try { Stop-Process -Id $main -Force -ErrorAction Stop } catch {".to_owned(),
         "  try { Get-Process -Id $main -ErrorAction Stop | Out-Null; $mainStatus = 'ERR' } catch { }".to_owned(),
         "}".to_owned(),
         "if ($walkFailed) { Write-Output 'WALK=DEGRADED' } else { Write-Output 'WALK=OK' }".to_owned(),
         "Write-Output (\"TREE=\" + (@($all) -join ','))".to_owned(),
+        "if ($childFailed) { Write-Output 'CHILD=ERR' } else { Write-Output 'CHILD=OK' }".to_owned(),
         "Write-Output (\"MAIN=\" + $mainStatus)".to_owned(),
     ]
     .join("\n")
@@ -426,19 +454,22 @@ fn build_main_kill_script(main_pid: u32) -> String {
     .join("\n")
 }
 
-fn parse_kill_markers(stdout: &str) -> (Option<bool>, Option<bool>) {
+fn parse_kill_markers(stdout: &str) -> (Option<bool>, Option<bool>, Option<bool>) {
     let mut walk = None;
     let mut main = None;
+    let mut children = None;
     for line in stdout.lines() {
         match line.trim() {
             "WALK=OK" => walk = Some(true),
             "WALK=DEGRADED" => walk = Some(false),
             "MAIN=OK" => main = Some(true),
             "MAIN=ERR" => main = Some(false),
+            "CHILD=OK" => children = Some(true),
+            "CHILD=ERR" => children = Some(false),
             _ => {}
         }
     }
-    (walk, main)
+    (walk, main, children)
 }
 
 fn parse_process_lines(stdout: &str) -> Vec<(u32, ProcessSnapshot)> {
