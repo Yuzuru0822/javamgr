@@ -15,3 +15,10 @@ scripts/fixtures/build*/
 # Rust 构建产物与本地工具链缓存
 /src-tauri/target/
 /.cargo-home/
+/.npm-cache/
+/.tmp/
+/.electron-cache/
+/.electron-builder-cache/
+/.local-appdata/
+/.superpowers/
+/.worktrees/
