@@ -270,11 +270,14 @@ fn valid_utf8_prefix(first: u8, second: Option<u8>) -> bool {
     }
 }
 
+const MAX_DECODED_LINE_BYTES: usize = 64 * 1024;
+
 /// Byte chunks to complete text lines, with CRLF and unterminated-tail handling.
 pub struct DecodedLineFeeder {
     decoder: RunDecoder,
     pending_text: String,
     ended: bool,
+    segmented_line: bool,
 }
 
 impl Default for DecodedLineFeeder {
@@ -289,6 +292,7 @@ impl DecodedLineFeeder {
             decoder: RunDecoder::new(override_),
             pending_text: String::new(),
             ended: false,
+            segmented_line: false,
         }
     }
 
@@ -322,18 +326,41 @@ impl DecodedLineFeeder {
         self.pending_text.clear();
         self.decoder.reset();
         self.ended = false;
+        self.segmented_line = false;
     }
 
     fn emit_complete(&mut self) -> Vec<String> {
-        let Some(last_newline) = self.pending_text.rfind('\n') else {
-            return Vec::new();
-        };
-        let after = self.pending_text.split_off(last_newline + 1);
-        let complete = std::mem::replace(&mut self.pending_text, after);
-        complete[..complete.len() - 1]
-            .split('\n')
-            .map(|line| strip_cr(line).to_owned())
-            .collect()
+        let mut lines = Vec::new();
+        loop {
+            // A long source line was already emitted as a segment. Its actual LF only ends
+            // that source line; do not manufacture an additional empty log line.
+            if self.segmented_line && self.pending_text.starts_with('\n') {
+                self.pending_text.remove(0);
+                self.segmented_line = false;
+                continue;
+            }
+            let first_newline = self.pending_text.find('\n');
+            if first_newline.is_some_and(|index| index < MAX_DECODED_LINE_BYTES) {
+                let end = first_newline.unwrap() + 1;
+                let complete: String = self.pending_text.drain(..end).collect();
+                lines.push(strip_cr(&complete[..complete.len() - 1]).to_owned());
+                self.segmented_line = false;
+                continue;
+            }
+            if self.pending_text.len() < MAX_DECODED_LINE_BYTES {
+                break;
+            }
+            let mut end = MAX_DECODED_LINE_BYTES;
+            while !self.pending_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let segment: String = self.pending_text.drain(..end).collect();
+            // This is a size segment, not a source line: never strip a trailing raw CR and
+            // never insert a byte into the encoded stream.
+            lines.push(segment);
+            self.segmented_line = true;
+        }
+        lines
     }
 }
 

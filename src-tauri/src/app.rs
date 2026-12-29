@@ -22,6 +22,7 @@ use crate::{
     error::{AppError, AppResult, IpcErrorCode},
     events::{EventBus, LOG_APPENDED, PROC_STATUS_CHANGED},
     log::{
+        decoder::DecodedLineFeeder,
         manager::{LogConfigProvider, LogManager, LogManagerOptions, ProjectLogConfig},
         store::LogStoreLimits,
     },
@@ -185,6 +186,11 @@ impl ProcessLogBridge {
             return;
         }
 
+        let encoding_override = self
+            .store
+            .project_snapshot(&event.project_id)
+            .and_then(|project| project.encoding_override)
+            .unwrap_or(EncodingOverride::Auto);
         let mut pipes = Vec::new();
         if let Some(pipe) = event.stdout.take() {
             pipes.push(("stdout", pipe));
@@ -211,16 +217,21 @@ impl ProcessLogBridge {
             let project_id = event.project_id.clone();
             let run_id = event.run_id.clone();
             tokio::spawn(async move {
-                read_process_pipe(pipe, stream_name, &project_id, &run_id, &bridge).await;
+                read_process_pipe(
+                    pipe,
+                    stream_name,
+                    &project_id,
+                    &run_id,
+                    encoding_override,
+                    &bridge,
+                )
+                .await;
                 bridge.reader_finished(&project_id, &run_id);
             });
         }
     }
 
     fn handle_status(self: &Arc<Self>, event: StatusChangedEvent) {
-        let Some(process) = self.process.get() else {
-            return;
-        };
         match event.status {
             RunStatus::Starting | RunStatus::Running => {
                 let Some(project) = self.store.project_snapshot(&event.project_id) else {
@@ -229,11 +240,7 @@ impl ProcessLogBridge {
                 if project.log_file_path.is_none() {
                     return;
                 }
-                let run_id = process
-                    .current_run_id(&event.project_id)
-                    .unwrap_or_else(|| {
-                        format!("reidentified-{}", event.start_time.unwrap_or_default())
-                    });
+                let run_id = self.effective_run_id(&event);
                 // mark_running callbacks take this fast path and never recursively lock operation.
                 if self.has_run(&event.project_id, &run_id) {
                     return;
@@ -270,9 +277,7 @@ impl ProcessLogBridge {
                 }
             }
             RunStatus::Stopped | RunStatus::AbnormalExit => {
-                let Some(run_id) = process.current_run_id(&event.project_id) else {
-                    return;
-                };
+                let run_id = self.effective_run_id(&event);
                 let _operation = self
                     .operation
                     .lock()
@@ -306,6 +311,13 @@ impl ProcessLogBridge {
                 }
             }
         }
+    }
+
+    fn effective_run_id(&self, event: &StatusChangedEvent) -> String {
+        self.process
+            .get()
+            .and_then(|process| process.current_run_id(&event.project_id))
+            .unwrap_or_else(|| format!("reidentified-{}", event.start_time.unwrap_or_default()))
     }
 
     fn has_run(&self, project_id: &str, run_id: &str) -> bool {
@@ -360,7 +372,7 @@ impl ProcessLogBridge {
         project_id: &str,
         run_id: &str,
         stream_name: &str,
-        line: &[u8],
+        line: &str,
         marked_running: &mut bool,
     ) {
         let _operation = self
@@ -375,11 +387,11 @@ impl ProcessLogBridge {
         {
             return;
         }
-        if !*marked_running && line.iter().any(|byte| !byte.is_ascii_whitespace()) {
+        if !*marked_running && line.chars().any(|character| !character.is_whitespace()) {
             process.mark_running_for_run(project_id, run_id);
             *marked_running = true;
         }
-        if let Err(error) = logs.ingest_stdout(project_id, line) {
+        if let Err(error) = logs.ingest_decoded_lines(project_id, vec![line.to_owned()]) {
             eprintln!("failed to ingest {stream_name} for {project_id}: {error}");
         }
     }
@@ -400,12 +412,21 @@ impl ProcessLogBridge {
             .operation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let terminal = self
-            .runs
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(project_id)
-            .is_some_and(|entry| entry.run_id == run_id && entry.terminal);
+        let terminal = {
+            let mut runs = self
+                .runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if runs
+                .get(project_id)
+                .is_some_and(|entry| entry.run_id == run_id && entry.terminal)
+            {
+                runs.remove(project_id);
+                true
+            } else {
+                false
+            }
+        };
         if !terminal {
             return;
         }
@@ -424,33 +445,24 @@ impl ProcessLogBridge {
     }
 }
 
-const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
-
 async fn read_process_pipe(
     mut pipe: ProcessPipe,
     stream_name: &'static str,
     project_id: &str,
     run_id: &str,
+    encoding_override: EncodingOverride,
     bridge: &ProcessLogBridge,
 ) {
-    let mut pending = Vec::new();
+    let mut feeder = DecodedLineFeeder::new(encoding_override);
     let mut buffer = [0_u8; 8192];
     let mut marked_running = false;
-    let mut segmented_line = false;
     loop {
         match tokio::io::AsyncReadExt::read(&mut pipe, &mut buffer).await {
             Ok(0) => break,
             Ok(read) => {
-                pending.extend_from_slice(&buffer[..read]);
-                drain_pending_lines(
-                    &mut pending,
-                    bridge,
-                    project_id,
-                    run_id,
-                    stream_name,
-                    &mut marked_running,
-                    &mut segmented_line,
-                );
+                for line in feeder.push(&buffer[..read]) {
+                    bridge.ingest_line(project_id, run_id, stream_name, &line, &mut marked_running);
+                }
             }
             Err(error) => {
                 eprintln!("failed to read {stream_name} for {project_id}: {error}");
@@ -458,51 +470,8 @@ async fn read_process_pipe(
             }
         }
     }
-    if !pending.is_empty() {
-        // Terminate this stream's EOF residual before the other stream can share the decoder.
-        pending.push(b'\n');
-        bridge.ingest_line(
-            project_id,
-            run_id,
-            stream_name,
-            &pending,
-            &mut marked_running,
-        );
-    }
-}
-
-fn drain_pending_lines(
-    pending: &mut Vec<u8>,
-    bridge: &ProcessLogBridge,
-    project_id: &str,
-    run_id: &str,
-    stream_name: &str,
-    marked_running: &mut bool,
-    segmented_line: &mut bool,
-) {
-    loop {
-        // A prior 64KiB segment was already terminated; consume the source line's own LF
-        // without manufacturing an additional blank log line.
-        if *segmented_line && pending.first() == Some(&b'\n') {
-            pending.remove(0);
-            *segmented_line = false;
-            continue;
-        }
-        let newline = pending.iter().position(|byte| *byte == b'\n');
-        if newline.is_some_and(|end| end < MAX_PENDING_LINE_BYTES) {
-            let end = newline.unwrap() + 1;
-            let line: Vec<u8> = pending.drain(..end).collect();
-            bridge.ingest_line(project_id, run_id, stream_name, &line, marked_running);
-            *segmented_line = false;
-            continue;
-        }
-        if pending.len() < MAX_PENDING_LINE_BYTES {
-            break;
-        }
-        let mut segment: Vec<u8> = pending.drain(..MAX_PENDING_LINE_BYTES).collect();
-        segment.push(b'\n');
-        bridge.ingest_line(project_id, run_id, stream_name, &segment, marked_running);
-        *segmented_line = true;
+    for line in feeder.flush() {
+        bridge.ingest_line(project_id, run_id, stream_name, &line, &mut marked_running);
     }
 }
 

@@ -451,6 +451,31 @@ impl LogManager {
         Ok(())
     }
 
+    /// Process integration for independent per-stream decoders. Lines are already decoded and
+    /// segmented; no project-level decoder is shared between stdout and stderr.
+    pub fn ingest_decoded_lines(&self, project_id: &str, lines: Vec<String>) -> io::Result<()> {
+        let gate = self.inner.project_gate(project_id);
+        let _operation = gate.lock().expect("project gate poisoned");
+        if self.inner.stopping.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "日志管理器已关闭，拒绝接收解码日志行",
+            ));
+        }
+        let route = {
+            let states = self.inner.states.lock().expect("log states poisoned");
+            let Some(state) = states.get(project_id) else {
+                return Ok(());
+            };
+            state.route
+        };
+        if route == LogSource::Stdout {
+            self.inner
+                .ingest_lines(project_id, lines, LogSource::Stdout, false);
+        }
+        Ok(())
+    }
+
     pub fn finish_stdout(&self, project_id: &str) {
         let gate = self.inner.project_gate(project_id);
         let _operation = gate.lock().expect("project gate poisoned");

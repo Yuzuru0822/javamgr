@@ -18,7 +18,8 @@ use java_mgr::{
     commands::{CHANNELS, MCP_TOOLS},
     config::{AppPaths, SettingsPatch},
     contracts::{
-        DiscoverySource, Jdk, Maven, Project, RunRecord, Settings, UpdaterState, UpdaterStatus,
+        DiscoverySource, EncodingOverride, Jdk, Maven, Project, RunRecord, Settings, UpdaterState,
+        UpdaterStatus,
     },
     error::{AppError, AppResult, IpcErrorCode},
     process::{
@@ -351,6 +352,19 @@ async fn fixture(projects: Vec<Project>, running: bool) -> Fixture {
 }
 
 async fn fixture_with_mavens(projects: Vec<Project>, mavens: Vec<Maven>, running: bool) -> Fixture {
+    fixture_with_mavens_and_run_id(projects, mavens, running, Some("run-fake")).await
+}
+
+async fn fixture_with_run_id(projects: Vec<Project>, run_id: Option<&str>) -> Fixture {
+    fixture_with_mavens_and_run_id(projects, vec![], true, run_id).await
+}
+
+async fn fixture_with_mavens_and_run_id(
+    projects: Vec<Project>,
+    mavens: Vec<Maven>,
+    running: bool,
+    run_id: Option<&str>,
+) -> Fixture {
     let root = TempDir::new().unwrap();
     let paths = AppPaths::new(root.path());
     write_seed(&paths.projects_file, &projects).await;
@@ -364,7 +378,7 @@ async fn fixture_with_mavens(projects: Vec<Project>, mavens: Vec<Maven>, running
                 pid: 4242,
                 start_time: 123_456,
                 log_source: java_mgr::contracts::LogSource::Stdout,
-                run_id: Some("run-fake".to_owned()),
+                run_id: run_id.map(str::to_owned),
             }],
         )
         .await;
@@ -1557,6 +1571,7 @@ async fn terminal_before_final_pipe_residual_does_not_lose_the_line() {
 
     // Force the process terminal transition before either pipe yields its final bytes.
     spawner.finish(0);
+    let mut stopped = false;
     for _ in 0..100 {
         let projects = fixture
             .state
@@ -1564,10 +1579,12 @@ async fn terminal_before_final_pipe_residual_does_not_lose_the_line() {
             .await
             .unwrap();
         if projects[0]["status"] == "STOPPED" {
+            stopped = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(stopped, "pipes must not be released before STOPPED");
     spawner.emit(0, true, b"ERROR final-residual", true).await;
     spawner.emit(0, false, b"", true).await;
 
@@ -1734,4 +1751,172 @@ async fn unterminated_large_pipe_input_is_segmented_without_data_loss() {
     assert!(history.iter().all(|line| line.len() <= 64 * 1024));
     spawner.finish(0);
     fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn old_timeout_cannot_unregister_or_finish_new_run() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("timeout-restart.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project(
+        "p-old-timeout",
+        "Old timeout",
+        jar_path.to_string_lossy().as_ref(),
+    );
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-old-timeout"}))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .dispatch("projects:restart", json!({"id":"p-old-timeout"}))
+        .await
+        .unwrap();
+    spawner.emit(1, true, b"INFO run2-boot\n", false).await;
+    spawner.emit(1, false, b"", true).await;
+    assert!(wait_for_history_line(&fixture.state, "p-old-timeout", "INFO run2-boot").await);
+
+    // Keep run 2 active beyond run 1's two-second fallback, then close run 1 pipes.
+    tokio::time::sleep(Duration::from_millis(2_200)).await;
+    spawner.emit(0, true, b"", true).await;
+    spawner.emit(0, false, b"", true).await;
+    spawner
+        .emit(1, true, b"INFO run2-after-old-timeout\n", true)
+        .await;
+    assert!(
+        wait_for_history_line(
+            &fixture.state,
+            "p-old-timeout",
+            "INFO run2-after-old-timeout"
+        )
+        .await,
+        "old timeout removed run2: {:?}",
+        stdout_history(&fixture.state, "p-old-timeout").await
+    );
+    spawner.finish(0);
+    spawner.finish(1);
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn legacy_none_run_id_uses_same_effective_id_for_restore_and_terminal() {
+    let root = TempDir::new().unwrap();
+    let log_path = root.path().join("legacy.log");
+    tokio::fs::write(&log_path, "INFO legacy-initial\n")
+        .await
+        .unwrap();
+    let mut seeded = project("p-legacy-none", "Legacy None", r"D:\apps\legacy.jar");
+    seeded.log_file_path = Some(log_path.to_string_lossy().into_owned());
+    let fixture = fixture_with_run_id(vec![seeded], None).await;
+    let stopped = fixture
+        .state
+        .dispatch("projects:stop", json!({"id":"p-legacy-none"}))
+        .await
+        .unwrap();
+    assert_eq!(stopped["ok"], true);
+    let mut events = fixture.state.events().subscribe();
+    tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .await
+        .unwrap()
+        .write_all(b"INFO after-legacy-stop\n")
+        .await
+        .unwrap();
+
+    let received_after_stop = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.channel == "log:appended"
+                && event.payload["projectId"] == "p-legacy-none"
+                && event.payload["lines"]
+                    .as_array()
+                    .is_some_and(|lines| lines.iter().any(|line| line == "INFO after-legacy-stop"))
+            {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        !received_after_stop,
+        "legacy file tailer remained active after terminal"
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+async fn assert_pipe_text_round_trip(
+    project_id: &str,
+    text: &str,
+    bytes: &[u8],
+    encoding_override: EncodingOverride,
+) {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("text.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let mut seeded = project(project_id, "Text", jar_path.to_string_lossy().as_ref());
+    seeded.encoding_override = Some(encoding_override);
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":project_id}))
+        .await
+        .unwrap();
+    spawner.emit(0, true, bytes, true).await;
+    spawner.emit(0, false, b"", true).await;
+    spawner.finish(0);
+
+    let mut recovered = String::new();
+    for _ in 0..200 {
+        recovered = stdout_history(&fixture.state, project_id).await.join("");
+        if recovered == text {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.state.shutdown().await.unwrap();
+    let mismatch = recovered
+        .char_indices()
+        .zip(text.char_indices())
+        .find(|(left, right)| left != right);
+    assert!(
+        recovered == text,
+        "recovered chars={} expected={} bytes={}/{} mismatch={mismatch:?} recovered_tail={:?} expected_tail={:?}",
+        recovered.chars().count(),
+        text.chars().count(),
+        recovered.len(),
+        text.len(),
+        recovered.chars().rev().take(12).collect::<String>(),
+        text.chars().rev().take(12).collect::<String>()
+    );
+}
+
+#[tokio::test]
+async fn long_utf8_chinese_segments_preserve_every_character() {
+    let text = "中".repeat(30_000);
+    assert_pipe_text_round_trip(
+        "p-utf8-text",
+        &text,
+        text.as_bytes(),
+        EncodingOverride::Utf8,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn long_gbk_chinese_segments_preserve_every_character() {
+    let text = format!("x{}", "服".repeat(40_000));
+    let bytes = encoding_rs::GBK.encode(&text).0.into_owned();
+    assert_pipe_text_round_trip("p-gbk-text", &text, &bytes, EncodingOverride::Gbk).await;
+}
+
+#[tokio::test]
+async fn segment_tail_cr_is_preserved_when_next_byte_is_not_lf() {
+    let text = format!("{}\rX", "a".repeat(64 * 1024 - 1));
+    assert_pipe_text_round_trip("p-cr-text", &text, text.as_bytes(), EncodingOverride::Utf8).await;
 }
