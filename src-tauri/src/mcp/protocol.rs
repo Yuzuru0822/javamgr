@@ -10,6 +10,8 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::error::AppError;
+
 use super::{
     tools::{apply_tool_defaults, is_known_tool, tool_definitions, validate_tool_arguments},
     McpBackend,
@@ -185,12 +187,12 @@ async fn call_tool(state: ProtocolState, request: &Value) -> Result<Value, RpcEr
             format!("Invalid arguments for tool {name}: {error}"),
         )
     })?;
-    let (payload, is_error) = match state.backend.call_tool(name, arguments).await {
+    let (payload, is_error) = match state.backend.call_tool(name, arguments.clone()).await {
         Ok(payload) => {
             let is_error = payload_is_error(name, &payload);
             (payload, is_error)
         }
-        Err(error) => (json!({"error":error.message}), true),
+        Err(error) => (app_error_payload(name, &error, &arguments), true),
     };
     let text = serde_json::to_string(&payload)
         .unwrap_or_else(|_| "{\"error\":\"JSON serialization failed\"}".to_owned());
@@ -201,7 +203,31 @@ async fn call_tool(state: ProtocolState, request: &Value) -> Result<Value, RpcEr
     Ok(result)
 }
 
+fn app_error_payload(name: &str, error: &AppError, arguments: &Value) -> Value {
+    let mut payload = json!({"error":error.message});
+    match name {
+        "delete_project" => {
+            payload["code"] = serde_json::to_value(error.code).unwrap_or(json!("INTERNAL"));
+        }
+        "scan_jars" => {
+            payload["rootDir"] = arguments.get("rootDir").cloned().unwrap_or(Value::Null);
+        }
+        "read_logs" => {
+            payload["source"] = arguments
+                .get("source")
+                .cloned()
+                .unwrap_or_else(|| json!("auto"));
+            payload["lines"] = json!([]);
+        }
+        _ => {}
+    }
+    payload
+}
+
 fn payload_is_error(name: &str, payload: &Value) -> bool {
+    if payload.get("error").and_then(Value::as_str).is_some() {
+        return true;
+    }
     match name {
         "start_project" | "stop_project" | "restart_project" => {
             payload.get("ok").and_then(Value::as_bool) == Some(false)
@@ -210,7 +236,6 @@ fn payload_is_error(name: &str, payload: &Value) -> bool {
             payload.get("failed").and_then(Value::as_u64).unwrap_or(0) > 0
                 && payload.get("created").and_then(Value::as_u64) == Some(0)
         }
-        "read_logs" | "search_logs" => payload.get("error").is_some(),
         _ => false,
     }
 }

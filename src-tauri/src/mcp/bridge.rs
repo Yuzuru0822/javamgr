@@ -140,9 +140,14 @@ where
         }
     }
 
-    // stdin EOF only closes the input side: every accepted response is drained first.
+    // stdin EOF is a client shutdown signal: never wait for a peer that may hang forever.
+    // Abort every unfinished task, then await each JoinHandle so sockets and writers are released.
+    tasks.abort_all();
     while let Some(completed) = tasks.join_next().await {
-        handle_forward_task(completed)?;
+        match completed {
+            Err(error) if error.is_cancelled() => {}
+            completed => handle_forward_task(completed)?,
+        }
     }
     Ok(())
 }
@@ -205,6 +210,7 @@ where
 {
     let mut stream = response.bytes_stream();
     let mut buffered = Vec::new();
+    let mut event_data = Vec::new();
     let mut forwarded = false;
     while let Some(chunk) = stream.next().await {
         let chunk =
@@ -212,12 +218,13 @@ where
         buffered.extend_from_slice(&chunk);
         while let Some(newline) = buffered.iter().position(|byte| *byte == b'\n') {
             let line: Vec<u8> = buffered.drain(..=newline).collect();
-            forwarded |= forward_sse_line(&line, &stdout).await?;
+            forwarded |= forward_sse_line(&line, &mut event_data, &stdout).await?;
         }
     }
     if !buffered.is_empty() {
-        forwarded |= forward_sse_line(&buffered, &stdout).await?;
+        forwarded |= forward_sse_line(&buffered, &mut event_data, &stdout).await?;
     }
+    forwarded |= flush_sse_event(&mut event_data, &stdout).await?;
     if !forwarded {
         return Err(internal_error(
             "主实例 SSE 响应不含 JSON-RPC data".to_owned(),
@@ -226,22 +233,40 @@ where
     Ok(())
 }
 
-async fn forward_sse_line<W>(line: &[u8], stdout: &Arc<Mutex<W>>) -> AppResult<bool>
+async fn forward_sse_line<W>(
+    line: &[u8],
+    event_data: &mut Vec<String>,
+    stdout: &Arc<Mutex<W>>,
+) -> AppResult<bool>
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let line = std::str::from_utf8(line)
         .map_err(|error| internal_error(format!("主实例 SSE 不是 UTF-8：{error}")))?;
-    let Some(data) = line.trim_end().strip_prefix("data:") else {
-        return Ok(false);
-    };
-    let data = data.trim();
-    if data.is_empty() {
+    let line = line.trim_end();
+    if line.is_empty() {
+        return flush_sse_event(event_data, stdout).await;
+    }
+    if let Some(data) = line.strip_prefix("data:") {
+        event_data.push(data.trim().to_owned());
+    }
+    Ok(false)
+}
+
+async fn flush_sse_event<W>(event_data: &mut Vec<String>, stdout: &Arc<Mutex<W>>) -> AppResult<bool>
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if event_data.is_empty() {
         return Ok(false);
     }
-    serde_json::from_str::<Value>(data)
+    let data = event_data.join("\n");
+    event_data.clear();
+    let value = serde_json::from_str::<Value>(&data)
         .map_err(|error| internal_error(format!("主实例 SSE data 不是 JSON-RPC：{error}")))?;
-    write_protocol_line(stdout, data).await?;
+    let compact = serde_json::to_string(&value)
+        .map_err(|error| internal_error(format!("序列化 SSE JSON-RPC 失败：{error}")))?;
+    write_protocol_line(stdout, &compact).await?;
     Ok(true)
 }
 

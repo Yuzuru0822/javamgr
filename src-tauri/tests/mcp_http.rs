@@ -212,6 +212,8 @@ async fn free_port() -> u16 {
 enum DummyBehavior {
     OutOfOrder,
     Sse,
+    SseMultiData,
+    Hanging,
     HttpError,
     Probe,
     ProbeLarge,
@@ -235,7 +237,13 @@ impl DummyServer {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        self.task.await.expect("dummy HTTP task");
+        if tokio::time::timeout(Duration::from_secs(1), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
     }
 }
 
@@ -299,6 +307,16 @@ async fn dummy_handler(State(state): State<DummyHttpState>, body: Bytes) -> Resp
                 .body(Body::from_stream(events))
                 .expect("SSE response")
         }
+        DummyBehavior::SseMultiData => {
+            let events = stream::iter(vec![Ok::<Bytes, std::io::Error>(Bytes::from(
+                "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":60,\ndata: \"result\":{\"ok\":true}}\n\n",
+            ))]);
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(events))
+                .expect("multi-data SSE response")
+        }
+        DummyBehavior::Hanging => std::future::pending::<Response>().await,
         DummyBehavior::HttpError => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error":"JSON error page must not reach stdout"})),
@@ -603,7 +621,7 @@ async fn domain_errors_are_tool_results_not_json_rpc_errors() {
             .expect("error JSON text"),
     )
     .expect("domain error payload");
-    assert_eq!(payload, json!({"error":"项目正在运行"}));
+    assert_eq!(payload, json!({"error":"项目正在运行","code":"CONFLICT"}));
     host.stop().await.expect("stop host");
 }
 
@@ -742,6 +760,133 @@ async fn log_error_payloads_are_tool_errors_even_when_backend_returns_ok() {
         .expect("log error JSON");
         assert_eq!(payload, json!({"error":"log unavailable"}));
     }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn every_tool_preserves_ok_error_payload_and_marks_it_as_error() {
+    let (host, backend, port, _temp) = running_host().await;
+    let cases = [
+        ("get_status", json!({"project":"demo"})),
+        (
+            "create_project",
+            json!({"name":"demo","jarPath":"D:\\demo.jar","jdkId":"jdk-17"}),
+        ),
+        ("update_project", json!({"project":"demo","name":"renamed"})),
+        ("delete_project", json!({"project":"demo","confirm":true})),
+        ("scan_jars", json!({"rootDir":"D:\\bad"})),
+        ("list_projects", json!({})),
+        ("start_project", json!({"project":"demo"})),
+    ];
+    for (index, (name, arguments)) in cases.into_iter().enumerate() {
+        let original = json!({
+            "error":"domain failure",
+            "code":"PAYLOAD_CODE",
+            "context":{"preserve":true},
+            "items":[1,2,3]
+        });
+        backend.return_next(original.clone());
+        let body = call_tool(port, 160 + index as i32, name, arguments).await;
+        assert_eq!(body["result"]["isError"], true, "{name}");
+        let payload: Value = serde_json::from_str(
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .expect("original error text"),
+        )
+        .expect("original error JSON");
+        assert_eq!(
+            payload, original,
+            "{name} dropped or changed payload fields"
+        );
+    }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn null_and_non_string_error_fields_do_not_set_generic_is_error() {
+    let (host, backend, port, _temp) = running_host().await;
+    for (index, error) in [Value::Null, Value::from(42)].into_iter().enumerate() {
+        backend.return_next(json!({"error":error,"ok":true}));
+        let body = call_tool(
+            port,
+            170 + index as i32,
+            "get_status",
+            json!({"project":"demo"}),
+        )
+        .await;
+        assert!(body["result"].get("isError").is_none());
+    }
+    backend.return_next(json!({"error":null,"lines":[]}));
+    let body = call_tool(port, 172, "read_logs", json!({"project":"demo"})).await;
+    assert!(body["result"].get("isError").is_none());
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn tool_specific_err_context_is_preserved() {
+    let (host, backend, port, _temp) = running_host().await;
+
+    backend.fail_next(AppError {
+        code: IpcErrorCode::Conflict,
+        message: "创建失败".to_owned(),
+        details: None,
+    });
+    let created = call_tool(
+        port,
+        180,
+        "create_project",
+        json!({"name":"demo","jarPath":"D:\\demo.jar","jdkId":"jdk-17"}),
+    )
+    .await;
+    let created_payload: Value = serde_json::from_str(
+        created["result"]["content"][0]["text"]
+            .as_str()
+            .expect("create error text"),
+    )
+    .expect("create error JSON");
+    assert_eq!(created_payload, json!({"error":"创建失败"}));
+
+    backend.fail_next(AppError {
+        code: IpcErrorCode::NotFound,
+        message: "扫描失败".to_owned(),
+        details: None,
+    });
+    let scanned = call_tool(port, 181, "scan_jars", json!({"rootDir":"D:\\bad"})).await;
+    assert_eq!(scanned["result"]["isError"], true);
+    let scanned_payload: Value = serde_json::from_str(
+        scanned["result"]["content"][0]["text"]
+            .as_str()
+            .expect("scan error text"),
+    )
+    .expect("scan error JSON");
+    assert_eq!(
+        scanned_payload,
+        json!({"error":"扫描失败","rootDir":"D:\\bad"})
+    );
+
+    backend.fail_next(AppError {
+        code: IpcErrorCode::NotFound,
+        message: "读取失败".to_owned(),
+        details: None,
+    });
+    let read = call_tool(
+        port,
+        182,
+        "read_logs",
+        json!({"project":"demo","source":"file","lines":50}),
+    )
+    .await;
+    assert_eq!(read["result"]["isError"], true);
+    let read_payload: Value = serde_json::from_str(
+        read["result"]["content"][0]["text"]
+            .as_str()
+            .expect("read error text"),
+    )
+    .expect("read error JSON");
+    assert_eq!(
+        read_payload,
+        json!({"error":"读取失败","source":"file","lines":[]})
+    );
     host.stop().await.expect("stop host");
 }
 
@@ -1067,7 +1212,7 @@ async fn port_probe_rejects_response_larger_than_one_mib() {
 }
 
 #[tokio::test]
-async fn stdio_pipelines_requests_and_drains_out_of_order_responses_after_eof() {
+async fn stdio_pipelines_requests_and_allows_out_of_order_responses() {
     let server = spawn_dummy_server(DummyBehavior::OutOfOrder).await;
     let (_temp, options) = dummy_bridge_options(server.port).await;
     let (agent, bridge_side) = tokio::io::duplex(16 * 1024);
@@ -1087,7 +1232,6 @@ async fn stdio_pipelines_requests_and_drains_out_of_order_responses_after_eof() 
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"test/fast\"}\n")
         .await
         .expect("write fast request");
-    agent_write.shutdown().await.expect("close requests");
 
     let first = tokio::time::timeout(Duration::from_secs(2), responses.next_line())
         .await
@@ -1103,6 +1247,7 @@ async fn stdio_pipelines_requests_and_drains_out_of_order_responses_after_eof() 
     let second: Value = serde_json::from_str(&second).expect("second JSON");
     assert_eq!(first["id"], 21, "fast response must overtake slow response");
     assert_eq!(second["id"], 20);
+    agent_write.shutdown().await.expect("close requests");
     tokio::time::timeout(Duration::from_secs(2), bridge)
         .await
         .expect("EOF drain timeout")
@@ -1128,7 +1273,6 @@ async fn stdio_streams_sse_data_frames_across_arbitrary_chunks() {
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"test/sse\"}\n")
         .await
         .expect("write SSE request");
-    agent_write.shutdown().await.expect("close SSE request");
 
     let first = tokio::time::timeout(Duration::from_millis(250), responses.next_line())
         .await
@@ -1147,6 +1291,7 @@ async fn stdio_streams_sse_data_frames_across_arbitrary_chunks() {
         .expect("second SSE line");
     let second: Value = serde_json::from_str(&second).expect("second SSE JSON");
     assert_eq!(second["id"], 31);
+    agent_write.shutdown().await.expect("close SSE request");
     tokio::time::timeout(Duration::from_secs(2), bridge)
         .await
         .expect("SSE EOF timeout")
@@ -1172,7 +1317,6 @@ async fn stdio_http_error_status_is_not_forwarded_to_stdout() {
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"test/error\"}\n")
         .await
         .expect("write error request");
-    agent_write.shutdown().await.expect("close error request");
     let result = tokio::time::timeout(Duration::from_secs(2), bridge)
         .await
         .expect("HTTP error bridge timeout")
@@ -1184,4 +1328,91 @@ async fn stdio_http_error_status_is_not_forwarded_to_stdout() {
         .expect("stdout check IO");
     assert!(line.is_none(), "HTTP error page reached stdout: {line:?}");
     server.stop().await;
+}
+
+#[tokio::test]
+async fn stdio_eof_cancels_hanging_http_tasks_without_stdout_errors() {
+    let server = spawn_dummy_server(DummyBehavior::Hanging).await;
+    let (_temp, options) = dummy_bridge_options(server.port).await;
+    let (agent, bridge_side) = tokio::io::duplex(16 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+    let mut bridge = tokio::spawn(run_stdio_bridge_with_options(
+        bridge_read,
+        bridge_write,
+        options,
+    ));
+    let (agent_read, mut agent_write) = tokio::io::split(agent);
+    let mut responses = BufReader::new(agent_read).lines();
+    agent_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"test/hanging\"}\n")
+        .await
+        .expect("write hanging request");
+    let mut request_started = false;
+    for _ in 0..20 {
+        if server.requests.lock().expect("requests lock").len() >= 2 {
+            request_started = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(request_started, "hanging HTTP request did not start");
+    agent_write.shutdown().await.expect("close hanging request");
+
+    let outcome = tokio::time::timeout(Duration::from_millis(500), &mut bridge).await;
+    let result = match outcome {
+        Ok(joined) => joined.expect("hanging bridge task"),
+        Err(_) => {
+            bridge.abort();
+            let _ = bridge.await;
+            server.stop().await;
+            panic!("bridge waited for a hanging HTTP response after stdin EOF");
+        }
+    };
+    server.stop().await;
+    assert!(
+        result.is_ok(),
+        "EOF cancellation returned an error: {result:?}"
+    );
+    let line = tokio::time::timeout(Duration::from_millis(200), responses.next_line())
+        .await
+        .expect("hanging stdout check timeout")
+        .expect("hanging stdout check IO");
+    assert!(
+        line.is_none(),
+        "hanging HTTP error reached stdout: {line:?}"
+    );
+}
+
+#[tokio::test]
+async fn stdio_sse_aggregates_multiple_data_lines_per_event() {
+    let server = spawn_dummy_server(DummyBehavior::SseMultiData).await;
+    let (_temp, options) = dummy_bridge_options(server.port).await;
+    let (agent, bridge_side) = tokio::io::duplex(16 * 1024);
+    let (bridge_read, bridge_write) = tokio::io::split(bridge_side);
+    let bridge = tokio::spawn(run_stdio_bridge_with_options(
+        bridge_read,
+        bridge_write,
+        options,
+    ));
+    let (agent_read, mut agent_write) = tokio::io::split(agent);
+    let mut responses = BufReader::new(agent_read).lines();
+    agent_write
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"test/sse-multi\"}\n")
+        .await
+        .expect("write multi-data SSE request");
+    let first = tokio::time::timeout(Duration::from_secs(1), responses.next_line())
+        .await
+        .expect("multi-data SSE timeout")
+        .expect("multi-data SSE IO");
+    agent_write
+        .shutdown()
+        .await
+        .expect("close multi-data request");
+    let result = bridge.await.expect("multi-data bridge task");
+    server.stop().await;
+    assert!(result.is_ok(), "multi-data SSE failed: {result:?}");
+    let first = first.expect("missing aggregated SSE response");
+    let first: Value = serde_json::from_str(&first).expect("aggregated SSE JSON");
+    assert_eq!(first["id"], 60);
+    assert_eq!(first["result"]["ok"], true);
 }
