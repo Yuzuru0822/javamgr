@@ -438,6 +438,14 @@ impl LogManager {
         self.inner.flush_stdout(project_id);
     }
 
+    /// Finishes one project's current run on normal or abnormal process exit.
+    /// The manager remains usable and the project may start a new run later.
+    pub fn finish_run(&self, project_id: &str) -> io::Result<()> {
+        let gate = self.inner.project_gate(project_id);
+        let _operation = gate.lock().expect("project gate poisoned");
+        self.inner.teardown(project_id)
+    }
+
     pub fn switch_route(&self, project_id: &str) -> io::Result<()> {
         let gate = self.inner.project_gate(project_id);
         let _operation = gate.lock().expect("project gate poisoned");
