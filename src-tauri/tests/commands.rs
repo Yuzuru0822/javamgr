@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use java_mgr::{
-    app::{AppState, NativeHost, PickFileOptions, UpdaterDispatch},
+    app::{AppState, HostReloader, NativeHost, PickFileOptions, UpdaterDispatch},
     commands::{CHANNELS, MCP_TOOLS},
     config::AppPaths,
     contracts::{
@@ -915,5 +915,104 @@ async fn maven_name_update_does_not_revalidate_stored_settings_path() {
         .unwrap();
     assert_eq!(updated[0]["name"], "Renamed Maven");
     assert_eq!(updated[0]["settingsPath"], r"D:\missing\settings.xml");
+    fixture.state.shutdown().await.unwrap();
+}
+
+struct DelayedHostReloader {
+    finished: tokio::sync::mpsc::Sender<()>,
+}
+
+#[async_trait]
+impl HostReloader for DelayedHostReloader {
+    async fn reload(&self, _previous: Settings, _current: Settings) -> AppResult<()> {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = self.finished.send(()).await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn settings_set_returns_before_delayed_reloader_finishes() {
+    let fixture = fixture(vec![], false).await;
+    let (finished, mut finished_rx) = tokio::sync::mpsc::channel(1);
+    fixture
+        .state
+        .set_host_reloader(Arc::new(DelayedHostReloader { finished }));
+
+    let saved = tokio::time::timeout(
+        Duration::from_millis(100),
+        fixture
+            .state
+            .dispatch("settings:set", json!({"mcpPort": 7788})),
+    )
+    .await
+    .expect("settings:set must not wait for the reloader")
+    .unwrap();
+    assert_eq!(saved["mcpPort"], 7788);
+    assert_eq!(fixture.state.store().settings_snapshot().mcp_port, 7788);
+
+    tokio::time::timeout(Duration::from_secs(2), finished_rx.recv())
+        .await
+        .expect("reloader must run after the response")
+        .unwrap();
+    fixture.state.shutdown().await.unwrap();
+}
+
+struct DelayedUpdater {
+    finished: tokio::sync::mpsc::Sender<()>,
+}
+
+impl DelayedUpdater {
+    fn status(state: UpdaterState) -> UpdaterStatus {
+        UpdaterStatus {
+            state,
+            version: None,
+            percent: None,
+            transferred: None,
+            total: None,
+            bytes_per_second: None,
+            error: None,
+        }
+    }
+}
+
+#[async_trait]
+impl UpdaterDispatch for DelayedUpdater {
+    async fn check(&self) -> AppResult<UpdaterStatus> {
+        Ok(Self::status(UpdaterState::Idle))
+    }
+
+    async fn install(&self) -> AppResult<()> {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = self.finished.send(()).await;
+        Ok(())
+    }
+
+    fn state(&self) -> UpdaterStatus {
+        Self::status(UpdaterState::NotAvailable)
+    }
+}
+
+#[tokio::test]
+async fn updater_install_returns_null_before_delayed_install_finishes() {
+    let fixture = fixture(vec![], false).await;
+    let (finished, mut finished_rx) = tokio::sync::mpsc::channel(1);
+    fixture
+        .state
+        .set_updater(Arc::new(DelayedUpdater { finished }));
+
+    let result = tokio::time::timeout(
+        Duration::from_millis(100),
+        fixture.state.dispatch("updater:installNow", json!({})),
+    )
+    .await
+    .expect("updater:installNow must not wait for installer shutdown")
+    .unwrap();
+    assert_eq!(result, Value::Null);
+
+    tokio::time::timeout(Duration::from_secs(2), finished_rx.recv())
+        .await
+        .expect("installer must run after the response")
+        .unwrap();
     fixture.state.shutdown().await.unwrap();
 }

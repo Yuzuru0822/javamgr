@@ -3,28 +3,28 @@
 //! McpHost::new / WebHost::new 接收同一 Arc<AppState>。若并行任务签名不同，仅在此装配层对齐。
 
 use std::{
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     time::Instant,
 };
 
+use async_trait::async_trait;
 use java_mgr::{
-    app::AppState,
-    contracts::{UpdaterState, UpdaterStatus},
+    app::{AppState, HostReloader, NativeHost, PickFileOptions, UpdaterDispatch},
+    contracts::{PortChangeReason, PortChangedEvent, Settings, UpdaterState, UpdaterStatus},
     error::{AppError, AppResult, IpcErrorCode},
     events::{EventBus, MCP_PORT_CHANGED, UPDATER_STATUS},
     mcp::McpHost,
     web::WebHost,
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{
-    image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, WindowEvent,
+    AppHandle, Emitter, Manager, RunEvent, State, WindowEvent,
 };
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_updater::{Update, UpdaterExt};
@@ -35,20 +35,25 @@ const MAIN_TRAY: &str = "main-tray";
 
 #[derive(Clone)]
 struct DesktopHosts {
+    state: Arc<AppState>,
     mcp: Arc<McpHost>,
     web: Arc<WebHost>,
+    gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DesktopHosts {
-    fn new(state: Arc<AppState>) -> Self {
+    fn new(state: Arc<AppState>, web_root: PathBuf) -> Self {
         Self {
             mcp: Arc::new(McpHost::new(state.clone())),
-            web: Arc::new(WebHost::new(state)),
+            web: Arc::new(WebHost::new(state.clone()).with_root(web_root)),
+            state,
+            gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
     async fn start(&self) {
-        if let Err(error) = self.mcp.start().await {
+        let _guard = self.gate.lock().await;
+        if let Err(error) = self.start_mcp(false).await {
             eprintln!("MCP host startup failed: {error}");
         }
         if let Err(error) = self.web.start().await {
@@ -57,12 +62,108 @@ impl DesktopHosts {
     }
 
     async fn stop(&self) {
+        let _guard = self.gate.lock().await;
         if let Err(error) = self.mcp.stop().await {
             eprintln!("MCP host shutdown failed: {error}");
+        }
+        if let Err(error) = tokio::fs::remove_file(self.state.mcp_port_file()).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("failed to remove MCP port file during desktop shutdown: {error}");
+            }
         }
         if let Err(error) = self.web.stop().await {
             eprintln!("Web host shutdown failed: {error}");
         }
+    }
+
+    async fn start_mcp(&self, user_changed: bool) -> AppResult<()> {
+        match self.mcp.start().await {
+            Ok(info) => {
+                let failed = info.error.is_some();
+                if failed || user_changed {
+                    self.state.events().emit(
+                        MCP_PORT_CHANGED,
+                        PortChangedEvent {
+                            port: info.port,
+                            reason: if failed {
+                                PortChangeReason::BindFailed
+                            } else {
+                                PortChangeReason::UserChanged
+                            },
+                            occupant_name: info.occupant_name.clone(),
+                        },
+                    )?;
+                }
+                if let Some(error) = info.error {
+                    eprintln!("MCP host is unavailable: {error}");
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.state.events().emit(
+                    MCP_PORT_CHANGED,
+                    PortChangedEvent {
+                        port: self.state.store().settings_snapshot().mcp_port,
+                        reason: PortChangeReason::BindFailed,
+                        occupant_name: None,
+                    },
+                )?;
+                Err(error)
+            }
+        }
+    }
+}
+
+impl DesktopHosts {
+    async fn reload(&self, previous: Settings, current: Settings) -> AppResult<()> {
+        let mcp_changed =
+            previous.mcp_enabled != current.mcp_enabled || previous.mcp_port != current.mcp_port;
+        let web_changed =
+            previous.web_enabled != current.web_enabled || previous.web_port != current.web_port;
+        if !mcp_changed && !web_changed {
+            return Ok(());
+        }
+
+        let _guard = self.gate.lock().await;
+        let mut first_error = None;
+        if mcp_changed {
+            if let Err(error) = self.start_mcp(true).await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        if web_changed {
+            if let Err(error) = self.web.start().await {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
+struct DesktopHostReloader {
+    hosts: Weak<DesktopHosts>,
+}
+
+impl DesktopHostReloader {
+    fn new(hosts: &Arc<DesktopHosts>) -> Self {
+        Self {
+            hosts: Arc::downgrade(hosts),
+        }
+    }
+}
+
+#[async_trait]
+impl HostReloader for DesktopHostReloader {
+    async fn reload(&self, previous: Settings, current: Settings) -> AppResult<()> {
+        let hosts = self
+            .hosts
+            .upgrade()
+            .ok_or_else(|| internal_error("MCP/Web 宿主已停止，无法重载".to_owned()))?;
+        hosts.reload(previous, current).await
     }
 }
 
@@ -71,18 +172,23 @@ struct PendingUpdate {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
 struct DesktopUpdater {
+    app: AppHandle,
     events: EventBus,
-    status: Mutex<UpdaterStatus>,
-    pending: tokio::sync::Mutex<Option<PendingUpdate>>,
+    shutdown: Weak<ShutdownCoordinator>,
+    status: Arc<Mutex<UpdaterStatus>>,
+    pending: Arc<tokio::sync::Mutex<Option<PendingUpdate>>>,
 }
 
 impl DesktopUpdater {
-    fn new(events: EventBus) -> Self {
+    fn new(app: AppHandle, events: EventBus, shutdown: &Arc<ShutdownCoordinator>) -> Self {
         Self {
+            app,
             events,
-            status: Mutex::new(empty_updater_status(UpdaterState::Idle)),
-            pending: tokio::sync::Mutex::new(None),
+            shutdown: Arc::downgrade(shutdown),
+            status: Arc::new(Mutex::new(empty_updater_status(UpdaterState::Idle))),
+            pending: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -108,7 +214,7 @@ impl DesktopUpdater {
         self.publish_status(status);
     }
 
-    fn begin_check(self: &Arc<Self>, app: &AppHandle) -> UpdaterStatus {
+    fn begin_check(&self) -> UpdaterStatus {
         let checking = {
             let mut current = self
                 .status
@@ -127,15 +233,14 @@ impl DesktopUpdater {
         };
         self.publish_status(checking.clone());
         let this = self.clone();
-        let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            this.check_and_download(app).await;
+            this.check_and_download().await;
         });
         checking
     }
 
-    async fn check_and_download(self: Arc<Self>, app: AppHandle) {
-        if let Err(error) = self.download_latest(&app).await {
+    async fn check_and_download(self) {
+        if let Err(error) = self.download_latest().await {
             self.set_status(UpdaterStatus {
                 error: Some(error),
                 ..empty_updater_status(UpdaterState::Error)
@@ -143,7 +248,8 @@ impl DesktopUpdater {
         }
     }
 
-    async fn download_latest(self: &Arc<Self>, app: &AppHandle) -> Result<(), String> {
+    async fn download_latest(&self) -> Result<(), String> {
+        let app = &self.app;
         let update = app
             .updater()
             .map_err(|error| error.to_string())?
@@ -204,16 +310,16 @@ impl DesktopUpdater {
         Ok(())
     }
 
-    async fn install_now(
-        &self,
-        app: AppHandle,
-        shutdown: Arc<ShutdownCoordinator>,
-    ) -> AppResult<()> {
+    async fn install_now(&self) -> AppResult<()> {
         if self.pending.lock().await.is_none() {
             return Ok(());
         }
 
         let version = self.snapshot().version;
+        let shutdown = self
+            .shutdown
+            .upgrade()
+            .ok_or_else(|| internal_error("应用已退出，无法安装更新".to_owned()))?;
         // Windows updater 会调用 cleanup_before_exit，可能绕过 RunEvent；先走同一幂等收尾。
         shutdown.shutdown().await;
         let installed = {
@@ -231,7 +337,7 @@ impl DesktopUpdater {
         match installed {
             Ok(()) => {
                 // install 在未自动结束进程的平台会返回；业务已收尾时绝不让 GUI 半退出驻留。
-                app.exit(0);
+                self.app.exit(0);
                 Ok(())
             }
             Err(error) => {
@@ -242,23 +348,78 @@ impl DesktopUpdater {
                     ..empty_updater_status(UpdaterState::Error)
                 });
                 // 收尾不可逆向重试；显式记录 Error 并继续退出，避免业务全关但 GUI 存活。
-                app.exit(1);
+                self.app.exit(1);
                 Err(internal_error(error))
             }
         }
     }
 }
 
+#[async_trait]
+impl UpdaterDispatch for DesktopUpdater {
+    async fn check(&self) -> AppResult<UpdaterStatus> {
+        Ok(self.begin_check())
+    }
+
+    async fn install(&self) -> AppResult<()> {
+        self.install_now().await
+    }
+
+    fn state(&self) -> UpdaterStatus {
+        self.snapshot()
+    }
+}
+
+struct TauriNativeHost {
+    app: AppHandle,
+}
+
+impl TauriNativeHost {
+    fn new(app: AppHandle) -> Self {
+        Self { app }
+    }
+}
+
+#[async_trait]
+impl NativeHost for TauriNativeHost {
+    async fn pick_file(&self, options: PickFileOptions) -> AppResult<Option<String>> {
+        let mut builder = self.app.dialog().file();
+        if let Some(window) = self.app.get_webview_window(MAIN_WINDOW) {
+            builder = builder.set_parent(&window);
+        }
+        if let Some(title) = options.title {
+            builder = builder.set_title(title);
+        }
+        for filter in options.filters.unwrap_or_default() {
+            let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
+            builder = builder.add_filter(filter.name, &extensions);
+        }
+
+        let selected = if options.directory.unwrap_or(false) {
+            builder.blocking_pick_folder()
+        } else {
+            builder.blocking_pick_file()
+        };
+        let Some(selected) = selected else {
+            return Ok(None);
+        };
+        let path = selected
+            .into_path()
+            .map_err(|error| internal_error(format!("selected path is not local: {error}")))?;
+        Ok(Some(path.to_string_lossy().into_owned()))
+    }
+}
+
 struct ShutdownCoordinator {
     state: Arc<AppState>,
-    hosts: DesktopHosts,
+    hosts: Arc<DesktopHosts>,
     started: AtomicBool,
     completed: AtomicBool,
     gate: tokio::sync::Mutex<()>,
 }
 
 impl ShutdownCoordinator {
-    fn new(state: Arc<AppState>, hosts: DesktopHosts) -> Self {
+    fn new(state: Arc<AppState>, hosts: Arc<DesktopHosts>) -> Self {
         Self {
             state,
             hosts,
@@ -315,70 +476,21 @@ fn internal_error(message: String) -> AppError {
     }
 }
 
-fn to_json(value: impl serde::Serialize) -> AppResult<Value> {
-    serde_json::to_value(value).map_err(|error| internal_error(error.to_string()))
-}
-
-/// 桌面与 Web 共用逻辑通道；只有桌面更新器在这里截获，其余请求直接进入共享 dispatcher。
+// 所有桌面请求经 AppState::dispatch 统一处理，错误形状由 AppError 保持。
+/// 桌面与 Web 共用同一个 dispatcher，包括全部 updater:* 通道。
 #[tauri::command]
 async fn invoke_channel(
-    app: AppHandle,
     state: State<'_, Arc<AppState>>,
-    updater: State<'_, Arc<DesktopUpdater>>,
-    shutdown: State<'_, Arc<ShutdownCoordinator>>,
     channel: String,
     payload: Value,
 ) -> AppResult<Value> {
-    match channel.as_str() {
-        "updater:check" => to_json(updater.begin_check(&app)),
-        "updater:getState" => to_json(updater.snapshot()),
-        "updater:installNow" => {
-            updater.install_now(app, shutdown.inner().clone()).await?;
-            Ok(Value::Null)
-        }
-        _ => state.inner().dispatch(&channel, payload).await,
-    }
+    state.inner().dispatch(&channel, payload).await
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct PickFileOptions {
-    title: Option<String>,
-    directory: bool,
-    filters: Vec<PickFileFilter>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PickFileFilter {
-    name: String,
-    extensions: Vec<String>,
-}
-
-/// 原生文件／目录选择；取消返回 null，JSON 形状与旧 app:pickFile 通道一致。
+/// 保留旧 Tauri command 名称，但校验与 NativeHost 调用统一走 app:pickFile。
 #[tauri::command]
-async fn pick_file(window: WebviewWindow, options: PickFileOptions) -> AppResult<Value> {
-    let mut builder = window.dialog().file().set_parent(&window);
-    if let Some(title) = options.title {
-        builder = builder.set_title(title);
-    }
-    for filter in options.filters {
-        let extensions: Vec<&str> = filter.extensions.iter().map(String::as_str).collect();
-        builder = builder.add_filter(filter.name, &extensions);
-    }
-
-    let selected = if options.directory {
-        builder.blocking_pick_folder()
-    } else {
-        builder.blocking_pick_file()
-    };
-    let Some(selected) = selected else {
-        return Ok(Value::Null);
-    };
-    let path = selected
-        .into_path()
-        .map_err(|error| internal_error(format!("selected path is not local: {error}")))?;
-    Ok(Value::String(path.to_string_lossy().into_owned()))
+async fn pick_file(state: State<'_, Arc<AppState>>, options: Value) -> AppResult<Value> {
+    state.inner().dispatch("app:pickFile", options).await
 }
 
 pub fn run(runtime: Arc<Runtime>) {
@@ -399,12 +511,20 @@ pub fn run(runtime: Arc<Runtime>) {
                 eprintln!("application state initialization failed: {error}");
                 error
             })?;
-            let hosts = DesktopHosts::new(state.clone());
-            let updater = Arc::new(DesktopUpdater::new(state.events().clone()));
+            let web_root = if cfg!(debug_assertions) {
+                std::env::current_dir()?.join("out").join("renderer")
+            } else {
+                app.path().resource_dir()?.join("out").join("renderer")
+            };
+            let hosts = Arc::new(DesktopHosts::new(state.clone(), web_root));
             let shutdown = Arc::new(ShutdownCoordinator::new(state.clone(), hosts.clone()));
+            let updater =
+                DesktopUpdater::new(app.handle().clone(), state.events().clone(), &shutdown);
+
+            state.set_updater(Arc::new(updater));
+            state.set_native_host(Arc::new(TauriNativeHost::new(app.handle().clone())));
+            state.set_host_reloader(Arc::new(DesktopHostReloader::new(&hosts)));
             app.manage(state.clone());
-            app.manage(hosts.clone());
-            app.manage(updater);
             app.manage(shutdown);
 
             setup_tray(app.handle())?;
@@ -488,7 +608,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &start_all, &stop_all, &quit])?;
 
-    let icon = Image::new_owned(include_bytes!("../icons/tray.rgba").to_vec(), 32, 32);
+    let icon = app
+        .default_window_icon()
+        .expect("Tauri bundle icons are configured")
+        .clone();
 
     TrayIconBuilder::with_id(MAIN_TRAY)
         .icon(icon)
