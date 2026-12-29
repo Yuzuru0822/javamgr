@@ -44,6 +44,8 @@ pub trait LogConfigProvider: Send + Sync + 'static {
 
 pub type LogBroadcaster = Arc<dyn Fn(LogChunk) + Send + Sync + 'static>;
 pub type MarkRunning = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+#[cfg(test)]
+type FlushProbe = Arc<dyn Fn() + Send + Sync + 'static>;
 
 pub struct LogManagerOptions {
     pub config: Arc<dyn LogConfigProvider>,
@@ -99,6 +101,8 @@ struct LogManagerInner {
     mark_running: Option<MarkRunning>,
     states: Mutex<HashMap<String, ProjectState>>,
     project_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    #[cfg(test)]
+    flush_probe: Mutex<Option<FlushProbe>>,
     stopping: AtomicBool,
 }
 
@@ -181,6 +185,17 @@ impl LogManagerInner {
             state.batch_started = None;
             (lines, source, state.writer.clone())
         };
+        #[cfg(test)]
+        {
+            let probe = self
+                .flush_probe
+                .lock()
+                .expect("flush probe poisoned")
+                .clone();
+            if let Some(probe) = probe {
+                probe();
+            }
+        }
         let write_result = if let Some(writer) = writer {
             writer.append(&lines)
         } else {
@@ -214,6 +229,8 @@ impl LogManagerInner {
                 .collect()
         };
         for project_id in due {
+            let gate = self.project_gate(&project_id);
+            let _operation = gate.lock().expect("project gate poisoned");
             let _ = Self::flush_batch(self, &project_id);
         }
     }
@@ -342,6 +359,8 @@ impl LogManager {
             mark_running: options.mark_running,
             states: Mutex::new(HashMap::new()),
             project_gates: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            flush_probe: Mutex::new(None),
             stopping: AtomicBool::new(false),
         });
         let weak: Weak<LogManagerInner> = Arc::downgrade(&inner);
@@ -690,4 +709,83 @@ fn current_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+
+    struct Config(ProjectLogConfig);
+
+    impl LogConfigProvider for Config {
+        fn project(&self, project_id: &str) -> Option<ProjectLogConfig> {
+            (self.0.id == project_id).then(|| self.0.clone())
+        }
+    }
+
+    #[test]
+    fn timed_flush_and_finish_run_are_serialized_before_writer_close() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "javamgr-flush-finish-race-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let config = Arc::new(Config(ProjectLogConfig {
+            id: "p1".into(),
+            log_file_path: None,
+            encoding_override: EncodingOverride::Auto,
+        }));
+        let mut options = LogManagerOptions::new(&root, config);
+        options.batch_flush_interval = Duration::from_millis(20);
+        let manager = Arc::new(LogManager::with_options(options));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let release_for_probe = Arc::clone(&release_rx);
+        *manager.inner.flush_probe.lock().unwrap() = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            let _ = release_for_probe.lock().unwrap().recv();
+        }));
+        manager.start_run("p1", "run-race").unwrap();
+        manager.ingest_stdout("p1", b"accepted-batch\n").unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let finishing = Arc::clone(&manager);
+        let (finish_tx, finish_rx) = mpsc::channel();
+        let finish = thread::spawn(move || {
+            let result = finishing.finish_run("p1");
+            finish_tx.send(result).unwrap();
+        });
+        let early_finish = finish_rx.recv_timeout(Duration::from_millis(100)).ok();
+        let finished_early = early_finish.is_some();
+        release_tx.send(()).unwrap();
+        let finish_result = match early_finish {
+            Some(result) => result,
+            None => finish_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        };
+        finish.join().unwrap();
+        manager.shutdown().unwrap();
+        let persisted = manager
+            .read_history(&ReadHistoryParams {
+                project_id: "p1".into(),
+                lines: Some(10),
+                source: Some(LogSourceChoice::Stdout),
+            })
+            .unwrap()
+            .lines;
+        let _ = fs::remove_dir_all(root);
+
+        assert!(
+            !finished_early,
+            "finish_run returned while timed flush held an accepted batch"
+        );
+        finish_result.unwrap();
+        assert_eq!(persisted, ["accepted-batch"]);
+    }
 }
