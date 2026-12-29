@@ -1,0 +1,805 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use async_trait::async_trait;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt},
+    process::{Child, Command},
+    sync::mpsc,
+    time::MissedTickBehavior,
+};
+
+use crate::{
+    contracts::{BuildOutputEvent, BuildState, BuildStatus, BuildStatusEvent, Jdk, Maven, Project},
+    error::{AppError, AppResult, IpcErrorCode},
+    events::{EventBus, BUILD_OUTPUT, BUILD_STATUS_CHANGED},
+};
+
+const DEFAULT_BUILD_COMMAND: &str = "clean package";
+const MAX_LINES: usize = 5_000;
+const OUTPUT_BATCH_LINES: usize = 100;
+const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const CANCEL_KILL_TIMEOUT: Duration = Duration::from_millis(8_000);
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Asynchronous read-only configuration boundary used by the build runner.
+#[async_trait]
+pub trait BuildCatalog: Send + Sync {
+    async fn get_project(&self, project_id: &str) -> AppResult<Option<Project>>;
+    async fn get_jdk(&self, jdk_id: &str) -> AppResult<Option<Jdk>>;
+    async fn get_maven(&self, maven_id: &str) -> AppResult<Option<Maven>>;
+}
+
+/// Complete process launch request, recorded verbatim by fake factories in tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildProcessSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub env: HashMap<String, String>,
+    pub hide_window: bool,
+    pub verbatim_command: bool,
+}
+
+/// Process abstraction: tests supply scripted streams and exits instead of Maven.
+#[async_trait]
+pub trait BuildProcess: Send {
+    fn pid(&self) -> Option<u32>;
+    fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Unpin + Send>>;
+    fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Unpin + Send>>;
+    async fn wait(&mut self) -> io::Result<Option<i32>>;
+    fn start_kill(&mut self) -> io::Result<()>;
+}
+
+pub trait BuildProcessFactory: Send + Sync {
+    fn spawn(&self, spec: BuildProcessSpec) -> io::Result<Box<dyn BuildProcess>>;
+}
+
+#[async_trait]
+pub trait BuildTreeKiller: Send + Sync {
+    async fn kill_tree(&self, pid: u32, timeout: Duration) -> io::Result<()>;
+}
+
+#[derive(Debug, Default)]
+pub struct SystemBuildProcessFactory;
+
+struct SystemBuildProcess {
+    child: Child,
+}
+
+#[async_trait]
+impl BuildProcess for SystemBuildProcess {
+    fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    fn take_stdout(&mut self) -> Option<Box<dyn AsyncRead + Unpin + Send>> {
+        self.child
+            .stdout
+            .take()
+            .map(|stdout| Box::new(stdout) as Box<dyn AsyncRead + Unpin + Send>)
+    }
+
+    fn take_stderr(&mut self) -> Option<Box<dyn AsyncRead + Unpin + Send>> {
+        self.child
+            .stderr
+            .take()
+            .map(|stderr| Box::new(stderr) as Box<dyn AsyncRead + Unpin + Send>)
+    }
+
+    async fn wait(&mut self) -> io::Result<Option<i32>> {
+        self.child.wait().await.map(|status| status.code())
+    }
+
+    fn start_kill(&mut self) -> io::Result<()> {
+        self.child.start_kill()
+    }
+}
+
+impl BuildProcessFactory for SystemBuildProcessFactory {
+    fn spawn(&self, spec: BuildProcessSpec) -> io::Result<Box<dyn BuildProcess>> {
+        let mut command = Command::new(&spec.program);
+        configure_command(&mut command, &spec);
+        let child = command.spawn()?;
+        Ok(Box::new(SystemBuildProcess { child }))
+    }
+}
+
+fn configure_command(command: &mut Command, spec: &BuildProcessSpec) {
+    command
+        .current_dir(&spec.cwd)
+        .env_clear()
+        .envs(&spec.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        if spec.verbatim_command {
+            if let Some((raw_command, leading_args)) = spec.args.split_last() {
+                command.args(leading_args);
+                command.as_std_mut().raw_arg(raw_command);
+            }
+        } else {
+            command.args(&spec.args);
+        }
+        if spec.hide_window {
+            command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        command.args(&spec.args);
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct SystemTreeKiller;
+
+#[async_trait]
+impl BuildTreeKiller for SystemTreeKiller {
+    async fn kill_tree(&self, pid: u32, timeout: Duration) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let mut command = Command::new("taskkill.exe");
+            command
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            use std::os::windows::process::CommandExt;
+            command.as_std_mut().creation_flags(CREATE_NO_WINDOW);
+
+            let output = tokio::time::timeout(timeout, command.output())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "终止进程树超时"))??;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!(
+                    "taskkill 失败：{}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )))
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (pid, timeout);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "process-tree cancellation is currently implemented for Windows",
+            ))
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct BuildRunner {
+    inner: Arc<RunnerInner>,
+}
+
+struct RunnerInner {
+    catalog: Arc<dyn BuildCatalog>,
+    events: EventBus,
+    process_factory: Arc<dyn BuildProcessFactory>,
+    tree_killer: Arc<dyn BuildTreeKiller>,
+    registry: Mutex<HashMap<String, RegistryEntry>>,
+}
+
+enum RegistryEntry {
+    Preparing,
+    Session(Arc<BuildSession>),
+}
+
+struct BuildSession {
+    state: Mutex<SessionState>,
+    pending_lines: Mutex<Vec<String>>,
+    cancel_requested: AtomicBool,
+    fallback_kill: mpsc::UnboundedSender<()>,
+    pid: Option<u32>,
+    started: Instant,
+}
+
+struct SessionState {
+    project_id: String,
+    status: BuildStatus,
+    command_line: String,
+    work_dir: String,
+    started_at: u64,
+    duration_ms: Option<u64>,
+    exit_code: Option<i32>,
+    lines: VecDeque<String>,
+}
+
+impl SessionState {
+    fn snapshot(&self) -> BuildState {
+        BuildState {
+            project_id: self.project_id.clone(),
+            status: self.status,
+            command_line: self.command_line.clone(),
+            work_dir: self.work_dir.clone(),
+            started_at: self.started_at,
+            duration_ms: self.duration_ms,
+            exit_code: self.exit_code,
+            lines: self.lines.iter().cloned().collect(),
+        }
+    }
+}
+
+impl BuildRunner {
+    pub fn new(
+        catalog: Arc<dyn BuildCatalog>,
+        events: EventBus,
+        process_factory: Arc<dyn BuildProcessFactory>,
+        tree_killer: Arc<dyn BuildTreeKiller>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RunnerInner {
+                catalog,
+                events,
+                process_factory,
+                tree_killer,
+                registry: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    pub async fn run(&self, project_id: &str) -> AppResult<BuildState> {
+        self.reserve(project_id)?;
+        match self.prepare(project_id).await {
+            Ok(prepared) => {
+                let state = prepared.session.state.lock().unwrap().snapshot();
+                self.inner.registry.lock().unwrap().insert(
+                    project_id.to_owned(),
+                    RegistryEntry::Session(prepared.session.clone()),
+                );
+                let inner = self.inner.clone();
+                tokio::spawn(async move {
+                    drive_build(
+                        inner,
+                        prepared.session,
+                        prepared.process,
+                        prepared.fallback_receiver,
+                    )
+                    .await;
+                });
+                Ok(state)
+            }
+            Err(error) => {
+                self.inner.registry.lock().unwrap().remove(project_id);
+                Err(error)
+            }
+        }
+    }
+
+    fn reserve(&self, project_id: &str) -> AppResult<()> {
+        let mut registry = self.inner.registry.lock().unwrap();
+        let running = match registry.get(project_id) {
+            Some(RegistryEntry::Preparing) => true,
+            Some(RegistryEntry::Session(session)) => {
+                session.state.lock().unwrap().status == BuildStatus::Running
+            }
+            None => false,
+        };
+        if running {
+            return Err(app_error(
+                IpcErrorCode::Conflict,
+                "该项目正在构建中，请等待完成或先取消",
+            ));
+        }
+        registry.insert(project_id.to_owned(), RegistryEntry::Preparing);
+        Ok(())
+    }
+
+    async fn prepare(&self, project_id: &str) -> AppResult<PreparedBuild> {
+        let project = self
+            .inner
+            .catalog
+            .get_project(project_id)
+            .await?
+            .ok_or_else(|| {
+                app_error(IpcErrorCode::NotFound, format!("项目不存在：{project_id}"))
+            })?;
+        let maven_id = project.maven_id.as_deref().ok_or_else(|| {
+            app_error(
+                IpcErrorCode::ValidationError,
+                "项目未配置构建信息（构建配置未绑定 Maven）",
+            )
+        })?;
+        let (maven, jdk) = tokio::join!(
+            self.inner.catalog.get_maven(maven_id),
+            self.inner.catalog.get_jdk(&project.jdk_id)
+        );
+        let maven = maven?.ok_or_else(|| {
+            app_error(
+                IpcErrorCode::NotFound,
+                "项目绑定的 Maven 已不存在，请到项目「构建配置」重新绑定",
+            )
+        })?;
+        let jdk = jdk?.ok_or_else(|| {
+            app_error(
+                IpcErrorCode::NotFound,
+                "项目绑定的 JDK 已不存在，请先在编辑页改绑 JDK",
+            )
+        })?;
+
+        let work_dir = resolve_build_work_dir(&project);
+        if project
+            .build_dir
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+        {
+            let valid = tokio::fs::metadata(&work_dir)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir());
+            if !valid {
+                return Err(app_error(
+                    IpcErrorCode::ValidationError,
+                    format!(
+                        "构建目录不存在：{}（项目「构建配置」里的构建目录配置有误）",
+                        work_dir.display()
+                    ),
+                ));
+            }
+        }
+
+        let maven_script = maven_script(&maven);
+        let valid = tokio::fs::metadata(&maven_script)
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        if !valid {
+            return Err(app_error(
+                IpcErrorCode::ValidationError,
+                format!(
+                    "Maven 脚本缺失：{}（目录被移动或损坏，请到 Maven 页修正路径）",
+                    maven_script.display()
+                ),
+            ));
+        }
+
+        let command_line = build_command_line(&project, &maven, &maven_script);
+        let spec = BuildProcessSpec {
+            program: "cmd.exe".to_owned(),
+            args: vec![
+                "/d".to_owned(),
+                "/s".to_owned(),
+                "/c".to_owned(),
+                command_line.clone(),
+            ],
+            cwd: work_dir.clone(),
+            env: build_environment(&project, &jdk),
+            hide_window: true,
+            verbatim_command: true,
+        };
+        let process = self.inner.process_factory.spawn(spec).map_err(|error| {
+            app_error(IpcErrorCode::Internal, format!("构建进程启动失败：{error}"))
+        })?;
+        let pid = process.pid();
+        let (fallback_sender, fallback_receiver) = mpsc::unbounded_channel();
+        let session = Arc::new(BuildSession {
+            state: Mutex::new(SessionState {
+                project_id: project_id.to_owned(),
+                status: BuildStatus::Running,
+                command_line,
+                work_dir: work_dir.to_string_lossy().into_owned(),
+                started_at: epoch_millis(),
+                duration_ms: None,
+                exit_code: None,
+                lines: VecDeque::with_capacity(MAX_LINES),
+            }),
+            pending_lines: Mutex::new(Vec::new()),
+            cancel_requested: AtomicBool::new(false),
+            fallback_kill: fallback_sender,
+            pid,
+            started: Instant::now(),
+        });
+        Ok(PreparedBuild {
+            session,
+            process,
+            fallback_receiver,
+        })
+    }
+
+    pub async fn stop(&self, project_id: &str) -> AppResult<()> {
+        let session = {
+            let registry = self.inner.registry.lock().unwrap();
+            match registry.get(project_id) {
+                Some(RegistryEntry::Session(session)) => Some(session.clone()),
+                _ => None,
+            }
+        };
+        let Some(session) = session else {
+            return Ok(());
+        };
+        if session.state.lock().unwrap().status != BuildStatus::Running
+            || session.cancel_requested.swap(true, Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+
+        push_line(
+            &self.inner,
+            &session,
+            "[javamgr] 正在取消构建（终止 mvn 进程树）…".to_owned(),
+        );
+        if let Some(pid) = session.pid {
+            if self
+                .inner
+                .tree_killer
+                .kill_tree(pid, CANCEL_KILL_TIMEOUT)
+                .await
+                .is_err()
+            {
+                let _ = session.fallback_kill.send(());
+            }
+        } else {
+            let _ = session.fallback_kill.send(());
+        }
+        Ok(())
+    }
+
+    pub fn get_state(&self, project_id: &str) -> Option<BuildState> {
+        let registry = self.inner.registry.lock().unwrap();
+        match registry.get(project_id) {
+            Some(RegistryEntry::Session(session)) => Some(session.state.lock().unwrap().snapshot()),
+            _ => None,
+        }
+    }
+}
+
+struct PreparedBuild {
+    session: Arc<BuildSession>,
+    process: Box<dyn BuildProcess>,
+    fallback_receiver: mpsc::UnboundedReceiver<()>,
+}
+
+/// Explicit buildDir wins; otherwise target/foo.jar means the Maven root above target.
+pub fn resolve_build_work_dir(project: &Project) -> PathBuf {
+    if let Some(build_dir) = project
+        .build_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        let path = PathBuf::from(build_dir);
+        if path.is_absolute() {
+            return path;
+        }
+        return std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path);
+    }
+
+    let jar_dir = Path::new(&project.jar_path)
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if jar_dir
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("target"))
+    {
+        jar_dir.parent().unwrap_or(jar_dir).to_path_buf()
+    } else {
+        jar_dir.to_path_buf()
+    }
+}
+
+pub fn build_command_line(project: &Project, maven: &Maven, maven_script: &Path) -> String {
+    let goals = project
+        .build_command
+        .as_deref()
+        .unwrap_or(DEFAULT_BUILD_COMMAND)
+        .split_whitespace()
+        .filter(|goal| !goal.is_empty());
+    let mut parts = vec![format!("\"{}\"", maven_script.display()), "-B".to_owned()];
+    if let Some(settings) = &maven.settings_path {
+        parts.push("-s".to_owned());
+        parts.push(quote_argument(settings));
+    }
+    if let Some(repository) = &maven.local_repo_path {
+        parts.push(quote_argument(&format!("-Dmaven.repo.local={repository}")));
+    }
+    parts.extend(goals.map(quote_argument));
+    parts.join(" ")
+}
+
+fn quote_argument(argument: &str) -> String {
+    if argument.chars().any(char::is_whitespace) {
+        format!("\"{argument}\"")
+    } else {
+        argument.to_owned()
+    }
+}
+
+fn build_environment(project: &Project, jdk: &Jdk) -> HashMap<String, String> {
+    let mut environment: HashMap<String, String> = std::env::vars().collect();
+    let inherited_path = environment
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+        .map(|(_, value)| value.clone())
+        .unwrap_or_default();
+    set_environment(&mut environment, "JAVA_HOME", jdk.home_path.clone());
+    let separator = if cfg!(windows) { ";" } else { ":" };
+    set_environment(
+        &mut environment,
+        "PATH",
+        format!(
+            "{}{separator}{inherited_path}",
+            Path::new(&jdk.home_path).join("bin").display()
+        ),
+    );
+    for (name, value) in &project.env_vars {
+        set_environment(&mut environment, name, value.clone());
+    }
+    environment
+}
+
+fn set_environment(environment: &mut HashMap<String, String>, name: &str, value: String) {
+    environment.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+    environment.insert(name.to_owned(), value);
+}
+
+fn maven_script(maven: &Maven) -> PathBuf {
+    let script = if cfg!(windows) { "mvn.cmd" } else { "mvn" };
+    Path::new(&maven.home_path).join("bin").join(script)
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+fn app_error(code: IpcErrorCode, message: impl Into<String>) -> AppError {
+    AppError {
+        code,
+        message: message.into(),
+        details: None,
+    }
+}
+
+async fn drive_build(
+    inner: Arc<RunnerInner>,
+    session: Arc<BuildSession>,
+    mut process: Box<dyn BuildProcess>,
+    mut fallback_receiver: mpsc::UnboundedReceiver<()>,
+) {
+    let mut stdout = process
+        .take_stdout()
+        .unwrap_or_else(|| Box::new(tokio::io::empty()));
+    let mut stderr = process
+        .take_stderr()
+        .unwrap_or_else(|| Box::new(tokio::io::empty()));
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut stdout_buffer = [0_u8; 8_192];
+    let mut stderr_buffer = [0_u8; 8_192];
+    let mut pending_bytes = Vec::new();
+    let mut flush_timer = tokio::time::interval(OUTPUT_FLUSH_INTERVAL);
+    flush_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    flush_timer.tick().await;
+
+    let exit = loop {
+        tokio::select! {
+            result = process.wait() => break result,
+            result = stdout.read(&mut stdout_buffer), if stdout_open => {
+                handle_read(&inner, &session, result, &stdout_buffer, &mut stdout_open, &mut pending_bytes, "stdout");
+            }
+            result = stderr.read(&mut stderr_buffer), if stderr_open => {
+                handle_read(&inner, &session, result, &stderr_buffer, &mut stderr_open, &mut pending_bytes, "stderr");
+            }
+            Some(()) = fallback_receiver.recv() => {
+                let _ = process.start_kill();
+            }
+            _ = flush_timer.tick() => flush_pending(&inner, &session),
+        }
+    };
+
+    if let Err(error) = &exit {
+        push_line(
+            &inner,
+            &session,
+            format!("[javamgr] 构建进程等待失败：{error}"),
+        );
+    }
+    if stdout_open {
+        drain_output(&inner, &session, &mut stdout, &mut pending_bytes, "stdout").await;
+    }
+    if stderr_open {
+        drain_output(&inner, &session, &mut stderr, &mut pending_bytes, "stderr").await;
+    }
+    if !pending_bytes.is_empty() {
+        let line = decode_line(&pending_bytes);
+        pending_bytes.clear();
+        push_line(&inner, &session, line);
+    }
+
+    let exit_code = match exit {
+        Ok(code) => code.unwrap_or(-1),
+        Err(_) => -1,
+    };
+    finish_build(&inner, &session, exit_code);
+}
+
+fn handle_read(
+    inner: &RunnerInner,
+    session: &Arc<BuildSession>,
+    result: io::Result<usize>,
+    bytes: &[u8],
+    open: &mut bool,
+    pending_bytes: &mut Vec<u8>,
+    stream_name: &str,
+) {
+    match result {
+        Ok(0) => *open = false,
+        Ok(count) => absorb_bytes(inner, session, pending_bytes, &bytes[..count]),
+        Err(error) => {
+            *open = false;
+            push_line(
+                inner,
+                session,
+                format!("[javamgr] 读取构建 {stream_name} 失败：{error}"),
+            );
+        }
+    }
+}
+
+async fn drain_output(
+    inner: &RunnerInner,
+    session: &Arc<BuildSession>,
+    reader: &mut Box<dyn AsyncRead + Unpin + Send>,
+    pending_bytes: &mut Vec<u8>,
+    stream_name: &str,
+) {
+    let mut buffer = [0_u8; 8_192];
+    loop {
+        match reader.read(&mut buffer).await {
+            Ok(0) => break,
+            Ok(count) => absorb_bytes(inner, session, pending_bytes, &buffer[..count]),
+            Err(error) => {
+                push_line(
+                    inner,
+                    session,
+                    format!("[javamgr] 读取构建 {stream_name} 失败：{error}"),
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn absorb_bytes(
+    inner: &RunnerInner,
+    session: &Arc<BuildSession>,
+    pending_bytes: &mut Vec<u8>,
+    bytes: &[u8],
+) {
+    pending_bytes.extend_from_slice(bytes);
+    while let Some(newline) = pending_bytes.iter().position(|byte| *byte == b'\n') {
+        let mut raw: Vec<u8> = pending_bytes.drain(..=newline).collect();
+        raw.pop();
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        push_line(inner, session, decode_line(&raw));
+    }
+}
+
+fn decode_line(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(line) => line.to_owned(),
+        Err(_) => encoding_rs::GBK.decode(bytes).0.into_owned(),
+    }
+}
+
+fn push_line(inner: &RunnerInner, session: &Arc<BuildSession>, line: String) {
+    {
+        let mut state = session.state.lock().unwrap();
+        if state.lines.len() == MAX_LINES {
+            state.lines.pop_front();
+        }
+        state.lines.push_back(line.clone());
+    }
+    let batch = {
+        let mut pending = session.pending_lines.lock().unwrap();
+        pending.push(line);
+        if pending.len() >= OUTPUT_BATCH_LINES {
+            Some(pending.drain(..).collect::<Vec<_>>())
+        } else {
+            None
+        }
+    };
+    if let Some(lines) = batch {
+        emit_output(inner, session, lines);
+    }
+}
+
+fn flush_pending(inner: &RunnerInner, session: &Arc<BuildSession>) {
+    let lines = {
+        let mut pending = session.pending_lines.lock().unwrap();
+        if pending.is_empty() {
+            return;
+        }
+        pending.drain(..).collect::<Vec<_>>()
+    };
+    emit_output(inner, session, lines);
+}
+
+fn emit_output(inner: &RunnerInner, session: &Arc<BuildSession>, lines: Vec<String>) {
+    let project_id = session.state.lock().unwrap().project_id.clone();
+    let _ = inner
+        .events
+        .emit(BUILD_OUTPUT, BuildOutputEvent { project_id, lines });
+}
+
+fn finish_build(inner: &RunnerInner, session: &Arc<BuildSession>, exit_code: i32) {
+    flush_pending(inner, session);
+    let cancelled = session.cancel_requested.load(Ordering::SeqCst);
+    let duration_ms = session.started.elapsed().as_millis() as u64;
+    let status = if cancelled {
+        BuildStatus::Cancelled
+    } else if exit_code == 0 {
+        BuildStatus::Success
+    } else {
+        BuildStatus::Failure
+    };
+    {
+        let mut state = session.state.lock().unwrap();
+        if state.status != BuildStatus::Running {
+            return;
+        }
+        state.status = status;
+        state.duration_ms = Some(duration_ms);
+        state.exit_code = if cancelled { None } else { Some(exit_code) };
+    }
+    let label = match status {
+        BuildStatus::Success => "成功",
+        BuildStatus::Failure => "失败",
+        BuildStatus::Cancelled => "已取消",
+        BuildStatus::Running => "未知",
+    };
+    let exit_label = if cancelled {
+        String::new()
+    } else {
+        format!("（退出码 {exit_code}）")
+    };
+    push_line(
+        inner,
+        session,
+        format!(
+            "[javamgr] 构建结束：{label}{exit_label}，耗时 {:.1}s",
+            duration_ms as f64 / 1_000.0
+        ),
+    );
+    flush_pending(inner, session);
+    let state = session.state.lock().unwrap().snapshot();
+    let _ = inner.events.emit(
+        BUILD_STATUS_CHANGED,
+        BuildStatusEvent {
+            project_id: state.project_id,
+            status,
+            exit_code: state.exit_code,
+            duration_ms: Some(duration_ms),
+        },
+    );
+}
