@@ -1,8 +1,12 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -15,8 +19,8 @@ use crate::{
     build::{BuildCatalog, BuildRunner, BuildTreeKiller, SystemBuildProcessFactory},
     config::{ensure_dirs, AppPaths, ConfigStore},
     contracts::{
-        EncodingOverride, ExitPolicy, Jdk, LogChunk, Maven, McpInfo, Project, ProjectRuntimeState,
-        RunStatus, Settings, StatusChangedEvent, UpdaterStatus, WebInfo,
+        EncodingOverride, EventLoopMetrics, Jdk, LogChunk, Maven, McpInfo, Project,
+        ProjectRuntimeState, RunStatus, Settings, StatusChangedEvent, UpdaterStatus, WebInfo,
     },
     error::{AppError, AppResult, IpcErrorCode},
     events::{EventBus, LOG_APPENDED, PROC_STATUS_CHANGED},
@@ -25,8 +29,8 @@ use crate::{
         store::LogStoreLimits,
     },
     process::{
-        ProcessCatalog, ProcessManager, ProcessManagerOptions, ProcessOps, RunSpawner,
-        WindowsProcessOps,
+        ProcessCatalog, ProcessManager, ProcessManagerOptions, ProcessOps, ProcessPipe, RunSpawner,
+        RunStartedEvent, Spawner, WindowsProcessOps,
     },
 };
 
@@ -159,6 +163,45 @@ struct ProcessLogBridge {
 }
 
 impl ProcessLogBridge {
+    fn handle_run_started(&self, event: &mut RunStartedEvent) {
+        let (Some(logs), Some(process)) = (self.logs.get(), self.process.get()) else {
+            return;
+        };
+        if let Err(error) = logs.start_run(&event.project_id, &event.run_id) {
+            eprintln!(
+                "failed to start log route for {}: {error}",
+                event.project_id
+            );
+            return;
+        }
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(event.project_id.clone(), event.run_id.clone());
+
+        let mut pipes = Vec::new();
+        if let Some(pipe) = event.stdout.take() {
+            pipes.push(("stdout", pipe));
+        }
+        if let Some(pipe) = event.stderr.take() {
+            pipes.push(("stderr", pipe));
+        }
+        let remaining = Arc::new(AtomicUsize::new(pipes.len()));
+        for (stream_name, pipe) in pipes {
+            let logs = Arc::clone(logs);
+            let process = process.clone();
+            let project_id = event.project_id.clone();
+            let run_id = event.run_id.clone();
+            let remaining = Arc::clone(&remaining);
+            tokio::spawn(async move {
+                read_process_pipe(pipe, stream_name, &project_id, &run_id, &logs, &process).await;
+                if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    logs.finish_stdout(&project_id);
+                }
+            });
+        }
+    }
+
     fn handle_status(&self, event: StatusChangedEvent) {
         let Some(logs) = self.logs.get() else {
             return;
@@ -168,17 +211,19 @@ impl ProcessLogBridge {
                 let Some(process) = self.process.get() else {
                     return;
                 };
-                let run_id = process.current_run_id(&event.project_id).or_else(|| {
-                    // Legacy reidentified file routes have no run id. They can still tail the
-                    // configured file; stdout remains history-only because no pipe survives.
-                    self.store
-                        .project_snapshot(&event.project_id)
-                        .filter(|project| project.log_file_path.is_some())
-                        .map(|_| format!("reidentified-{}", event.start_time.unwrap_or_default()))
-                });
-                let Some(run_id) = run_id else {
+                let Some(project) = self.store.project_snapshot(&event.project_id) else {
                     return;
                 };
+                // New runs (including stdout) are started by run_started_hook. This branch only
+                // restores file-tail routes whose pipes no longer exist after reidentification.
+                if project.log_file_path.is_none() {
+                    return;
+                }
+                let run_id = process
+                    .current_run_id(&event.project_id)
+                    .unwrap_or_else(|| {
+                        format!("reidentified-{}", event.start_time.unwrap_or_default())
+                    });
                 let unchanged = self
                     .active_runs
                     .lock()
@@ -196,29 +241,279 @@ impl ProcessLogBridge {
                             .insert(event.project_id, run_id);
                     }
                     Err(error) => eprintln!(
-                        "failed to start log route for {}: {error}",
+                        "failed to restore file log route for {}: {error}",
                         event.project_id
                     ),
                 }
             }
             RunStatus::Stopped | RunStatus::AbnormalExit => {
-                let active = self
-                    .active_runs
+                self.active_runs
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .remove(&event.project_id)
-                    .is_some();
-                if active {
-                    if let Err(error) = logs.finish_run(&event.project_id) {
-                        eprintln!(
-                            "failed to finish log route for {}: {error}",
-                            event.project_id
-                        );
-                    }
+                    .remove(&event.project_id);
+                if let Err(error) = logs.finish_run(&event.project_id) {
+                    eprintln!(
+                        "failed to finish log route for {}: {error}",
+                        event.project_id
+                    );
                 }
             }
         }
     }
+}
+
+async fn read_process_pipe(
+    mut pipe: ProcessPipe,
+    stream_name: &'static str,
+    project_id: &str,
+    run_id: &str,
+    logs: &LogManager,
+    process: &ProcessManager,
+) {
+    let mut pending = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut marked_running = false;
+    loop {
+        match tokio::io::AsyncReadExt::read(&mut pipe, &mut buffer).await {
+            Ok(0) => break,
+            Ok(read) => {
+                pending.extend_from_slice(&buffer[..read]);
+                let mut consumed = 0;
+                while let Some(relative_end) =
+                    pending[consumed..].iter().position(|byte| *byte == b'\n')
+                {
+                    let end = consumed + relative_end + 1;
+                    let line = pending[consumed..end].to_vec();
+                    ingest_process_line(
+                        logs,
+                        process,
+                        project_id,
+                        run_id,
+                        stream_name,
+                        &line,
+                        &mut marked_running,
+                    );
+                    consumed = end;
+                }
+                if consumed > 0 {
+                    pending.drain(..consumed);
+                }
+            }
+            Err(error) => {
+                eprintln!("failed to read {stream_name} for {project_id}: {error}");
+                break;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        // LogManager has one decoder per project. Terminate this stream's EOF residual so it
+        // cannot join the other stream's residual before the shared finish_stdout call.
+        pending.push(b'\n');
+        ingest_process_line(
+            logs,
+            process,
+            project_id,
+            run_id,
+            stream_name,
+            &pending,
+            &mut marked_running,
+        );
+    }
+}
+
+fn ingest_process_line(
+    logs: &LogManager,
+    process: &ProcessManager,
+    project_id: &str,
+    run_id: &str,
+    stream_name: &str,
+    line: &[u8],
+    marked_running: &mut bool,
+) {
+    if !*marked_running && line.iter().any(|byte| !byte.is_ascii_whitespace()) {
+        process.mark_running_for_run(project_id, run_id);
+        *marked_running = true;
+    }
+    if let Err(error) = logs.ingest_stdout(project_id, line) {
+        eprintln!("failed to ingest {stream_name} for {project_id}: {error}");
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EventLoopMonitorOptions {
+    pub sample_interval: Duration,
+    pub window: Duration,
+    pub high_threshold: Duration,
+    pub sustained: Duration,
+}
+
+impl Default for EventLoopMonitorOptions {
+    fn default() -> Self {
+        Self {
+            sample_interval: Duration::from_secs(1),
+            window: Duration::from_secs(30),
+            high_threshold: Duration::from_millis(100),
+            sustained: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct EventLoopSample {
+    at: Instant,
+    lag_ms: f64,
+}
+
+#[derive(Debug, Default)]
+struct EventLoopSamples {
+    values: VecDeque<EventLoopSample>,
+    high_since: Option<Instant>,
+}
+
+struct EventLoopWorker {
+    stop: tokio::sync::watch::Sender<bool>,
+    join: tokio::task::JoinHandle<()>,
+}
+
+/// Tokio scheduling-lag monitor with the same rolling semantics as the Electron monitor.
+pub struct EventLoopMonitor {
+    options: EventLoopMonitorOptions,
+    samples: Arc<Mutex<EventLoopSamples>>,
+    worker: Mutex<Option<EventLoopWorker>>,
+}
+
+impl EventLoopMonitor {
+    pub fn new(options: EventLoopMonitorOptions) -> Self {
+        Self {
+            options,
+            samples: Arc::new(Mutex::new(EventLoopSamples::default())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn start(&self) {
+        let mut worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if worker.is_some() {
+            return;
+        }
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let samples = Arc::clone(&self.samples);
+        let options = self.options.clone();
+        let join = tokio::spawn(async move {
+            loop {
+                let scheduled = Instant::now();
+                tokio::task::yield_now().await;
+                Self::record_samples(&samples, scheduled, scheduled.elapsed(), options.window);
+                tokio::select! {
+                    () = tokio::time::sleep(options.sample_interval) => {}
+                    _ = stopped.changed() => break,
+                }
+            }
+        });
+        *worker = Some(EventLoopWorker { stop, join });
+    }
+
+    pub async fn stop(&self) -> AppResult<()> {
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(worker) = worker else {
+            return Ok(());
+        };
+        let _ = worker.stop.send(true);
+        worker
+            .join
+            .await
+            .map_err(|error| internal(format!("Tokio 调度指标采样任务停止失败：{error}")))
+    }
+
+    pub fn metrics(&self) -> EventLoopMetrics {
+        self.metrics_at(Instant::now())
+    }
+
+    #[doc(hidden)]
+    pub fn record_at(&self, at: Instant, lag: Duration) {
+        Self::record_samples(&self.samples, at, lag, self.options.window);
+    }
+
+    #[doc(hidden)]
+    pub fn metrics_at(&self, at: Instant) -> EventLoopMetrics {
+        let mut samples = self
+            .samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::evict(&mut samples, at, self.options.window);
+        let mut lags: Vec<f64> = samples.values.iter().map(|sample| sample.lag_ms).collect();
+        lags.sort_by(f64::total_cmp);
+        let p95 = if lags.is_empty() {
+            0.0
+        } else {
+            let index = (0.95_f64 * lags.len() as f64).ceil() as usize;
+            lags[index.saturating_sub(1).min(lags.len() - 1)]
+        };
+        let high = p95 > self.options.high_threshold.as_secs_f64() * 1000.0;
+        let sustained_high = if high {
+            let since = samples.high_since.get_or_insert(at);
+            at.saturating_duration_since(*since) >= self.options.sustained
+        } else {
+            samples.high_since = None;
+            false
+        };
+        EventLoopMetrics {
+            last_ms: round_metric(
+                samples
+                    .values
+                    .back()
+                    .map(|sample| sample.lag_ms)
+                    .unwrap_or(0.0),
+            ),
+            p95_ms: round_metric(p95),
+            samples: samples.values.len().min(u32::MAX as usize) as u32,
+            window_ms: self.options.window.as_millis().min(u128::from(u64::MAX)) as u64,
+            sustained_high,
+        }
+    }
+
+    fn record_samples(
+        samples: &Arc<Mutex<EventLoopSamples>>,
+        at: Instant,
+        lag: Duration,
+        window: Duration,
+    ) {
+        let mut samples = samples
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        samples.values.push_back(EventLoopSample {
+            at,
+            lag_ms: lag.as_secs_f64() * 1000.0,
+        });
+        Self::evict(&mut samples, at, window);
+    }
+
+    fn evict(samples: &mut EventLoopSamples, at: Instant, window: Duration) {
+        while samples
+            .values
+            .front()
+            .is_some_and(|sample| at.saturating_duration_since(sample.at) > window)
+        {
+            samples.values.pop_front();
+        }
+    }
+}
+
+impl Default for EventLoopMonitor {
+    fn default() -> Self {
+        Self::new(EventLoopMonitorOptions::default())
+    }
+}
+
+fn round_metric(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
 }
 
 pub struct AppState {
@@ -228,6 +523,7 @@ pub struct AppState {
     logs: Arc<LogManager>,
     build: BuildRunner,
     events: EventBus,
+    event_loop: EventLoopMonitor,
     web_root: PathBuf,
     mcp_info: RwLock<Option<McpInfo>>,
     web_info: RwLock<Option<WebInfo>>,
@@ -270,6 +566,15 @@ impl AppState {
         paths: AppPaths,
         ops: Arc<dyn ProcessOps>,
     ) -> AppResult<Arc<Self>> {
+        Self::init_with_paths_and_process_ops_and_spawner(paths, ops, Arc::new(RunSpawner)).await
+    }
+
+    #[doc(hidden)]
+    pub async fn init_with_paths_and_process_ops_and_spawner(
+        paths: AppPaths,
+        ops: Arc<dyn ProcessOps>,
+        spawner: Arc<dyn Spawner>,
+    ) -> AppResult<Arc<Self>> {
         ensure_dirs(&paths).await?;
         let store = ConfigStore::init(paths.clone()).await?;
         let events = EventBus::new(EVENT_CAPACITY);
@@ -285,10 +590,11 @@ impl AppState {
 
         let status_events = events.clone();
         let status_bridge = Arc::clone(&bridge);
+        let run_bridge = Arc::clone(&bridge);
         let process = ProcessManager::with_options(
             catalog.clone(),
             ops.clone(),
-            Arc::new(RunSpawner::new()),
+            spawner,
             paths.runs_file.clone(),
             ProcessManagerOptions {
                 broadcaster: Some(Arc::new(move |event| {
@@ -296,6 +602,9 @@ impl AppState {
                         eprintln!("failed to publish process status: {error}");
                     }
                     status_bridge.handle_status(event);
+                })),
+                run_started_hook: Some(Arc::new(move |event| {
+                    run_bridge.handle_run_started(event);
                 })),
                 ..ProcessManagerOptions::default()
             },
@@ -364,6 +673,7 @@ impl AppState {
             logs,
             build,
             events,
+            event_loop: EventLoopMonitor::default(),
             mcp_info: RwLock::new(None),
             web_info: RwLock::new(None),
             updater: RwLock::new(None),
@@ -372,6 +682,7 @@ impl AppState {
             shutdown_gate: tokio::sync::Mutex::new(()),
         });
 
+        state.event_loop.start();
         // Reidentification failure is non-fatal, matching the legacy startup behavior.
         if let Err(error) = state.process.initialize().await {
             eprintln!("process reidentification failed; continuing startup: {error}");
@@ -530,6 +841,10 @@ impl AppState {
         &self.build
     }
 
+    pub(crate) fn event_loop_metrics(&self) -> EventLoopMetrics {
+        self.event_loop.metrics()
+    }
+
     pub async fn dispatch(&self, channel: &str, payload: Value) -> AppResult<Value> {
         crate::commands::dispatch(self, channel, payload).await
     }
@@ -548,15 +863,24 @@ impl AppState {
         if let Err(error) = self.logs.shutdown() {
             first_error = Some(internal(format!("日志管理器关闭失败：{error}")));
         }
+        if let Err(error) = self.event_loop.stop().await {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
 
         let settings = self.store.settings_snapshot();
-        if settings.exit_policy == ExitPolicy::StopAll {
-            let _ = self.process.kill_all_for_exit().await;
-        }
-        if let Err(error) = self.process.prepare_for_exit().await {
-            if first_error.is_none() {
-                first_error = Some(internal(format!("进程退出准备失败：{error}")));
-            }
+        let outcome = self.process.prepare_exit(settings.exit_policy).await;
+        if !outcome.failed.is_empty() && first_error.is_none() {
+            first_error = Some(AppError {
+                code: IpcErrorCode::Internal,
+                message: format!(
+                    "退出时终止失败：{} 个项目未能停止：{}",
+                    outcome.failed.len(),
+                    outcome.failed.join("、")
+                ),
+                details: Some(serde_json::json!({"failed": outcome.failed})),
+            });
         }
         if let Err(error) = self.store.shutdown().await {
             if first_error.is_none() {

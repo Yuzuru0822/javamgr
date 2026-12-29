@@ -1,26 +1,34 @@
 use std::{
     collections::HashMap,
+    io,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use java_mgr::{
-    app::{AppState, NativeHost, PickFileOptions, UpdaterDispatch},
+    app::{
+        AppState, EventLoopMonitor, EventLoopMonitorOptions, NativeHost, PickFileOptions,
+        UpdaterDispatch,
+    },
     commands::{CHANNELS, MCP_TOOLS},
-    config::AppPaths,
+    config::{AppPaths, SettingsPatch},
     contracts::{
         DiscoverySource, Jdk, Maven, Project, RunRecord, Settings, UpdaterState, UpdaterStatus,
     },
     error::{AppError, AppResult, IpcErrorCode},
-    process::{KillResult, ProcessOps, ProcessPresence, ProcessSnapshot},
+    process::{
+        KillResult, ProcessExit, ProcessOps, ProcessPipe, ProcessPresence, ProcessSnapshot,
+        SpawnRequest, SpawnedProcess, Spawner,
+    },
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
+use tokio::{io::AsyncWriteExt, sync::oneshot};
 
 const CHANNEL_NAMES: [&str; 39] = [
     "projects:list",
@@ -126,12 +134,17 @@ fn maven() -> Maven {
 #[derive(Default)]
 struct FakeProcessOps {
     kills: AtomicUsize,
+    fail_kills: AtomicBool,
     kill_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeProcessOps {
     fn set_kill_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         *self.kill_hook.lock().unwrap() = Some(hook);
+    }
+
+    fn set_kill_failure(&self, fail: bool) {
+        self.fail_kills.store(fail, Ordering::SeqCst);
     }
 }
 
@@ -159,6 +172,13 @@ impl ProcessOps for FakeProcessOps {
 
     async fn kill_tree(&self, _pid: u32, _timeout: Duration) -> KillResult {
         self.kills.fetch_add(1, Ordering::SeqCst);
+        if self.fail_kills.load(Ordering::SeqCst) {
+            return KillResult {
+                ok: false,
+                error: Some("injected kill failure".to_owned()),
+                ..KillResult::default()
+            };
+        }
         if let Some(hook) = self.kill_hook.lock().unwrap().clone() {
             hook();
         }
@@ -166,6 +186,84 @@ impl ProcessOps for FakeProcessOps {
             ok: true,
             ..KillResult::default()
         }
+    }
+}
+
+struct ScriptedProcess {
+    stdout: Option<ProcessPipe>,
+    stderr: Option<ProcessPipe>,
+    exit: oneshot::Receiver<ProcessExit>,
+}
+
+#[async_trait]
+impl SpawnedProcess for ScriptedProcess {
+    fn pid(&self) -> Option<u32> {
+        Some(4242)
+    }
+
+    fn take_stdout(&mut self) -> Option<ProcessPipe> {
+        self.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<ProcessPipe> {
+        self.stderr.take()
+    }
+
+    async fn wait(self: Box<Self>) -> io::Result<ProcessExit> {
+        self.exit
+            .await
+            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
+    }
+}
+
+struct ScriptedSpawner {
+    stdout_chunks: Vec<&'static [u8]>,
+    stderr_chunks: Vec<&'static [u8]>,
+    exit: Mutex<Option<oneshot::Sender<ProcessExit>>>,
+}
+
+impl ScriptedSpawner {
+    fn new(stdout_chunks: Vec<&'static [u8]>, stderr_chunks: Vec<&'static [u8]>) -> Arc<Self> {
+        Arc::new(Self {
+            stdout_chunks,
+            stderr_chunks,
+            exit: Mutex::new(None),
+        })
+    }
+
+    fn finish(&self) {
+        if let Some(exit) = self.exit.lock().unwrap().take() {
+            let _ = exit.send(ProcessExit { code: Some(0) });
+        }
+    }
+}
+
+#[async_trait]
+impl Spawner for ScriptedSpawner {
+    async fn spawn(&self, _request: SpawnRequest) -> io::Result<Box<dyn SpawnedProcess>> {
+        let (stdout, mut stdout_writer) = tokio::io::duplex(32);
+        let (stderr, mut stderr_writer) = tokio::io::duplex(32);
+        let (exit, receiver) = oneshot::channel();
+        *self.exit.lock().unwrap() = Some(exit);
+        let stdout_chunks = self.stdout_chunks.clone();
+        let stderr_chunks = self.stderr_chunks.clone();
+        tokio::spawn(async move {
+            for chunk in stdout_chunks {
+                stdout_writer.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        tokio::spawn(async move {
+            for chunk in stderr_chunks {
+                stderr_writer.write_all(chunk).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+        });
+        Ok(Box::new(ScriptedProcess {
+            stdout: Some(Box::new(stdout)),
+            stderr: Some(Box::new(stderr)),
+            exit: receiver,
+        }))
     }
 }
 
@@ -212,6 +310,40 @@ async fn fixture_with_mavens(projects: Vec<Project>, mavens: Vec<Maven>, running
     let state = AppState::init_with_paths_and_process_ops(paths.clone(), ops.clone())
         .await
         .unwrap();
+    Fixture {
+        _root: root,
+        paths,
+        state,
+        ops,
+    }
+}
+
+async fn fixture_with_spawner(projects: Vec<Project>, spawner: Arc<ScriptedSpawner>) -> Fixture {
+    let root = TempDir::new().unwrap();
+    let paths = AppPaths::new(root.path());
+    write_seed(&paths.projects_file, &projects).await;
+    let mut jdk = jdk();
+    jdk.home_path = paths
+        .user_data_dir
+        .join("fake-jdk")
+        .to_string_lossy()
+        .into_owned();
+    tokio::fs::create_dir_all(Path::new(&jdk.home_path).join("bin"))
+        .await
+        .unwrap();
+    tokio::fs::write(
+        Path::new(&jdk.home_path).join("bin").join("java.exe"),
+        b"fake",
+    )
+    .await
+    .unwrap();
+    write_seed(&paths.jdks_file, vec![jdk]).await;
+    write_seed(&paths.mavens_file, Vec::<Maven>::new()).await;
+    let ops = Arc::new(FakeProcessOps::default());
+    let state =
+        AppState::init_with_paths_and_process_ops_and_spawner(paths.clone(), ops.clone(), spawner)
+            .await
+            .unwrap();
     Fixture {
         _root: root,
         paths,
@@ -787,10 +919,11 @@ async fn lightweight_host_accessors_and_metrics_keep_contract_shape() {
         .dispatch("app:getEventLoopMetrics", json!({}))
         .await
         .unwrap();
-    assert_eq!(
-        metrics,
-        json!({"lastMs":0.0,"p95Ms":0.0,"samples":0,"windowMs":30000,"sustainedHigh":false})
-    );
+    assert_eq!(metrics["windowMs"], 30_000);
+    assert!(metrics["lastMs"].as_f64().is_some_and(f64::is_finite));
+    assert!(metrics["p95Ms"].as_f64().is_some_and(f64::is_finite));
+    assert!(metrics["samples"].is_u64());
+    assert!(metrics["sustainedHigh"].is_boolean());
     let mcp = fixture.state.mcp_info();
     assert_eq!(mcp.port, Settings::default().mcp_port);
     assert!(!mcp.enabled);
@@ -915,5 +1048,385 @@ async fn maven_name_update_does_not_revalidate_stored_settings_path() {
         .unwrap();
     assert_eq!(updated[0]["name"], "Renamed Maven");
     assert_eq!(updated[0]["settingsPath"], r"D:\missing\settings.xml");
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn maven_update_enforces_empty_local_repo_and_both_tri_state_fields() {
+    let root = TempDir::new().unwrap();
+    let settings_file = root.path().join("settings.xml");
+    tokio::fs::write(&settings_file, "<settings/>")
+        .await
+        .unwrap();
+    let mut seeded = maven();
+    seeded.local_repo_path = Some(r"D:\repo-old".to_owned());
+    let fixture = fixture_with_mavens(vec![], vec![seeded], false).await;
+
+    assert_code(
+        fixture
+            .state
+            .dispatch(
+                "maven:update",
+                json!({"id":"maven-1","homePath":r"D:\fake-maven","localRepoPath":""}),
+            )
+            .await,
+        IpcErrorCode::ValidationError,
+    );
+
+    let cleared_settings = fixture
+        .state
+        .dispatch(
+            "maven:update",
+            json!({"id":"maven-1","homePath":r"D:\fake-maven","settingsPath":null}),
+        )
+        .await
+        .unwrap();
+    assert!(cleared_settings[0].get("settingsPath").is_none());
+    assert_eq!(cleared_settings[0]["localRepoPath"], r"D:\repo-old");
+
+    let cleared_repo = fixture
+        .state
+        .dispatch(
+            "maven:update",
+            json!({
+                "id":"maven-1",
+                "homePath":r"D:\fake-maven",
+                "settingsPath":settings_file,
+                "localRepoPath":null
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared_repo[0]["settingsPath"],
+        settings_file.to_string_lossy().as_ref()
+    );
+    assert!(cleared_repo[0].get("localRepoPath").is_none());
+
+    let new_repo = fixture
+        .state
+        .dispatch(
+            "maven:update",
+            json!({"id":"maven-1","homePath":r"D:\fake-maven","localRepoPath":r"D:\repo-new"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_repo[0]["localRepoPath"], r"D:\repo-new");
+    let preserved = fixture
+        .state
+        .dispatch(
+            "maven:update",
+            json!({"id":"maven-1","homePath":r"D:\fake-maven","name":"Still Renamed"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(preserved[0]["localRepoPath"], r"D:\repo-new");
+    assert_eq!(
+        preserved[0]["settingsPath"],
+        settings_file.to_string_lossy().as_ref()
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_reports_kill_failure_and_still_closes_config_store() {
+    let seeded = project("p-exit-fail", "Exit failure", r"D:\apps\exit.jar");
+    let fixture = fixture(vec![seeded], true).await;
+    fixture
+        .state
+        .dispatch("settings:set", json!({"exitPolicy":"stopAll"}))
+        .await
+        .unwrap();
+    fixture.ops.set_kill_failure(true);
+
+    let error = fixture
+        .state
+        .shutdown()
+        .await
+        .expect_err("kill failure must be returned");
+    assert!(error.message.contains("p-exit-fail") || error.message.contains("退出"));
+    let write_after_shutdown = fixture
+        .state
+        .store()
+        .set_settings(SettingsPatch {
+            close_to_tray: Some(false),
+            ..SettingsPatch::default()
+        })
+        .await;
+    assert!(
+        write_after_shutdown.is_err(),
+        "ConfigStore was not shut down"
+    );
+    fixture.state.store().shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn route_switch_failure_reports_saved_project_in_error_details() {
+    let root = TempDir::new().unwrap();
+    let log_path = root.path().join("running.log");
+    tokio::fs::write(&log_path, "INFO locked\n").await.unwrap();
+    #[cfg(windows)]
+    let _log_lock = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&log_path)
+            .unwrap()
+    };
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("switch.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-switch", "Switch", jar_path.to_string_lossy().as_ref());
+    let spawner = ScriptedSpawner::new(vec![b"INFO boot\n"], vec![]);
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    let started = fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-switch"}))
+        .await
+        .unwrap();
+    assert_eq!(started["ok"], true);
+    for _ in 0..100 {
+        if let Ok(history) = fixture
+            .state
+            .dispatch("logs:readHistory", json!({"projectId":"p-switch"}))
+            .await
+        {
+            if history["lines"]
+                .as_array()
+                .is_some_and(|lines| !lines.is_empty())
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut update = project_payload("Switch saved", jar_path.to_string_lossy().as_ref());
+    update["id"] = json!("p-switch");
+    update["logFilePath"] = json!(log_path);
+    let error = assert_code(
+        fixture.state.dispatch("projects:update", update).await,
+        IpcErrorCode::Internal,
+    );
+    let details = error.details.expect("saved error details");
+    assert_eq!(details["saved"], true);
+    assert_eq!(details["updated"]["id"], "p-switch");
+    assert_eq!(details["updated"]["name"], "Switch saved");
+    assert_eq!(
+        details["updated"]["logFilePath"],
+        log_path.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        fixture
+            .state
+            .store()
+            .project_snapshot("p-switch")
+            .unwrap()
+            .log_file_path
+            .as_deref(),
+        Some(log_path.to_string_lossy().as_ref())
+    );
+    spawner.finish();
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn tokio_metrics_collect_real_samples_and_stop_with_app_state() {
+    let fixture = fixture(vec![], false).await;
+    let mut sampled = None;
+    for _ in 0..100 {
+        let metrics = fixture
+            .state
+            .dispatch("app:getEventLoopMetrics", json!({}))
+            .await
+            .unwrap();
+        if metrics["samples"].as_u64().unwrap_or(0) > 0 {
+            sampled = Some(metrics);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let sampled = sampled.expect("Tokio monitor did not collect a real scheduling sample");
+    assert_eq!(sampled["windowMs"], 30_000);
+    assert!(sampled["lastMs"].as_f64().unwrap().is_finite());
+    assert!(sampled["p95Ms"].as_f64().unwrap().is_finite());
+
+    fixture.state.shutdown().await.unwrap();
+    let stopped = fixture
+        .state
+        .dispatch("app:getEventLoopMetrics", json!({}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let later = fixture
+        .state
+        .dispatch("app:getEventLoopMetrics", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(later["samples"], stopped["samples"]);
+}
+
+#[test]
+fn event_loop_monitor_computes_rolling_p95_and_expires_samples() {
+    let monitor = EventLoopMonitor::new(EventLoopMonitorOptions {
+        window: Duration::from_secs(30),
+        ..EventLoopMonitorOptions::default()
+    });
+    let base = Instant::now();
+    monitor.record_at(base, Duration::from_millis(10));
+    monitor.record_at(base + Duration::from_secs(1), Duration::from_millis(200));
+    let current = monitor.metrics_at(base + Duration::from_secs(1));
+    assert_eq!(current.samples, 2);
+    assert_eq!(current.last_ms, 200.0);
+    assert_eq!(current.p95_ms, 200.0);
+    assert_eq!(current.window_ms, 30_000);
+    assert!(!current.sustained_high);
+
+    let retained = monitor.metrics_at(base + Duration::from_secs(31));
+    assert_eq!(retained.samples, 1);
+    let expired = monitor.metrics_at(base + Duration::from_secs(32));
+    assert_eq!(expired.samples, 0);
+    assert_eq!(expired.last_ms, 0.0);
+    assert_eq!(expired.p95_ms, 0.0);
+}
+
+#[test]
+fn event_loop_monitor_marks_high_only_after_full_sustained_window() {
+    let monitor = EventLoopMonitor::new(EventLoopMonitorOptions::default());
+    let base = Instant::now();
+    monitor.record_at(base, Duration::from_millis(200));
+    assert!(!monitor.metrics_at(base).sustained_high);
+    assert!(
+        !monitor
+            .metrics_at(base + Duration::from_secs(29))
+            .sustained_high
+    );
+    assert!(
+        monitor
+            .metrics_at(base + Duration::from_secs(30))
+            .sustained_high
+    );
+    assert!(
+        !monitor
+            .metrics_at(base + Duration::from_secs(31))
+            .sustained_high
+    );
+}
+
+#[tokio::test]
+async fn run_started_hook_keeps_stream_lines_independent_and_flushes_eof_residuals() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("app.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-pipes", "Pipes", jar_path.to_string_lossy().as_ref());
+    let spawner = ScriptedSpawner::new(
+        vec![b"INFO out-half", b"-joined\nERROR stdout-tail"],
+        vec![b"WARN err-line\nERR", b"OR stderr-tail"],
+    );
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    let started = fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-pipes"}))
+        .await
+        .unwrap();
+    assert_eq!(started["ok"], true);
+
+    let expected = [
+        "INFO out-half-joined",
+        "ERROR stdout-tail",
+        "WARN err-line",
+        "ERROR stderr-tail",
+    ];
+    let mut observed = Vec::new();
+    for _ in 0..200 {
+        if let Ok(history) = fixture
+            .state
+            .dispatch(
+                "logs:readHistory",
+                json!({"projectId":"p-pipes","lines":20,"source":"stdout"}),
+            )
+            .await
+        {
+            observed = history["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|line| line.as_str().unwrap().to_owned())
+                .collect();
+            if expected
+                .iter()
+                .all(|line| observed.iter().any(|seen| seen == line))
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    for line in expected {
+        assert!(
+            observed.iter().any(|seen| seen == line),
+            "missing {line}: {observed:?}"
+        );
+    }
+    assert!(!observed.iter().any(|line| line.contains("joinedERROR")));
+
+    let projects = fixture
+        .state
+        .dispatch("projects:list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(projects[0]["status"], "RUNNING");
+    spawner.finish();
+    for _ in 0..100 {
+        let projects = fixture
+            .state
+            .dispatch("projects:list", json!({}))
+            .await
+            .unwrap();
+        if projects[0]["status"] == "STOPPED" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reidentified_file_run_restores_incremental_tailing() {
+    let root = TempDir::new().unwrap();
+    let log_path = root.path().join("reidentified.log");
+    tokio::fs::write(&log_path, "INFO initial\n").await.unwrap();
+    let mut seeded = project("p-tail", "Tail", r"D:\apps\tail.jar");
+    seeded.log_file_path = Some(log_path.to_string_lossy().into_owned());
+    let fixture = fixture(vec![seeded], true).await;
+    let mut events = fixture.state.events().subscribe();
+    tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .await
+        .unwrap()
+        .write_all(b"INFO increment\n")
+        .await
+        .unwrap();
+
+    let mut received = false;
+    for _ in 0..20 {
+        let event = tokio::time::timeout(Duration::from_secs(4), events.recv())
+            .await
+            .expect("timed out waiting for reidentified file tail")
+            .unwrap();
+        if event.channel == "log:appended"
+            && event.payload["projectId"] == "p-tail"
+            && event.payload["lines"]
+                .as_array()
+                .is_some_and(|lines| lines.iter().any(|line| line == "INFO increment"))
+        {
+            received = true;
+            break;
+        }
+    }
+    assert!(received, "reidentified file route did not tail new content");
     fixture.state.shutdown().await.unwrap();
 }

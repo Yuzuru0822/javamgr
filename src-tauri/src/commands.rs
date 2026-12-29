@@ -15,9 +15,9 @@ use crate::{
     },
     config::{JdkInput, MavenInput, SettingsPatch},
     contracts::{
-        BuildState, EncodingOverride, EventLoopMetrics, Jdk, LogCleanupScope, McpProjectSummary,
-        Project, ProjectInput, ProjectRuntimeState, ProjectWithRuntime, ReadHistoryParams,
-        RunStatus, SearchParams, SearchResult,
+        BuildState, EncodingOverride, Jdk, LogCleanupScope, McpProjectSummary, Project,
+        ProjectInput, ProjectRuntimeState, ProjectWithRuntime, ReadHistoryParams, RunStatus,
+        SearchParams, SearchResult,
     },
     error::{AppError, AppResult, IpcErrorCode},
     events::JDK_SCAN_PROGRESS,
@@ -438,14 +438,15 @@ pub async fn dispatch(state: &AppState, channel: &str, payload: Value) -> AppRes
                 .to_owned();
             let before = state.store().project_snapshot(&id);
             let updated = state.store().update_project(input.into_input()).await?;
+            let updated_json = to_json(&updated)?;
             if before
                 .as_ref()
                 .and_then(|project| project.log_file_path.as_deref())
                 != updated.log_file_path.as_deref()
             {
-                state.logs().switch_route(&id).map_err(io_error)?;
+                switch_route_after_save(state, &id, updated_json.clone())?;
             }
-            to_json(updated)
+            Ok(updated_json)
         }
         "projects:delete" => {
             let input: DeletePayload = parse(channel, payload)?;
@@ -652,6 +653,14 @@ pub async fn dispatch(state: &AppState, channel: &str, payload: Value) -> AppRes
             if let Some(name) = &input.name {
                 require_non_empty(name, "name")?;
             }
+            for (field, value) in [
+                ("settingsPath", &input.settings_path),
+                ("localRepoPath", &input.local_repo_path),
+            ] {
+                if let TriState::Value(value) = value {
+                    require_non_empty(value, field)?;
+                }
+            }
             let existing = state.store().maven_snapshot(&input.id).ok_or_else(|| {
                 error(
                     IpcErrorCode::NotFound,
@@ -784,13 +793,7 @@ pub async fn dispatch(state: &AppState, channel: &str, payload: Value) -> AppRes
         "settings:set" => set_settings(state, payload).await,
         "app:getMcpInfo" => to_json(state.mcp_info()),
         "app:getVersion" => Ok(Value::String(state.version().to_owned())),
-        "app:getEventLoopMetrics" => to_json(EventLoopMetrics {
-            last_ms: 0.0,
-            p95_ms: 0.0,
-            samples: 0,
-            window_ms: 30_000,
-            sustained_high: false,
-        }),
+        "app:getEventLoopMetrics" => to_json(state.event_loop_metrics()),
         "app:pickFile" => {
             reject_null_fields(&payload, &["title", "directory", "filters"])?;
             let options: PickFileOptions = parse(channel, payload)?;
@@ -1035,6 +1038,18 @@ fn validate_settings_patch(patch: &SettingsPatch) -> AppResult<()> {
         return Err(validation("scanRoots 不能包含空字符串"));
     }
     Ok(())
+}
+
+fn switch_route_after_save(state: &AppState, project_id: &str, updated: Value) -> AppResult<()> {
+    state.logs().switch_route(project_id).map_err(|cause| {
+        let mut error = io_error(cause);
+        error.message = format!("项目配置已保存，但日志路由切换失败：{}", error.message);
+        error.details = Some(json!({
+            "saved": true,
+            "updated": updated,
+        }));
+        error
+    })
 }
 
 async fn delete_project(state: &AppState, id: &str, confirm: bool) -> AppResult<Project> {
@@ -1451,10 +1466,11 @@ pub async fn call_mcp_tool(state: &AppState, name: &str, args: Value) -> AppResu
                     build_dir: merge_optional(input.build_dir, existing.build_dir.clone()),
                 })
                 .await?;
+            let updated_json = to_json(&updated)?;
             if existing.log_file_path != updated.log_file_path {
-                state.logs().switch_route(&existing.id).map_err(io_error)?;
+                switch_route_after_save(state, &existing.id, updated_json.clone())?;
             }
-            to_json(json!({"updated": updated}))
+            Ok(json!({"updated": updated_json}))
         }
         "delete_project" => {
             let input: DeleteProjectToolArgs = parse(name, args)?;
