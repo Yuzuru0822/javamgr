@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import viteConfig from '../../vite.config'
 import tauriConfig from '../../src-tauri/tauri.conf.json'
@@ -17,5 +18,11 @@ describe('Task 8 桌面构建配置审查回归', () => {
     const pubkey = tauriConfig.plugins.updater.pubkey
     expect(pubkey).not.toBe('REPLACE_WITH_MINISIGN_PUBLIC_KEY')
     expect(Buffer.from(pubkey, 'base64').toString('utf8')).toContain('minisign public key')
+  })
+
+  it('打包配置引用实际存在的 Windows 图标资源', () => {
+    expect(tauriConfig.bundle.icon).toEqual(['icons/icon.ico', 'icons/icon.png'])
+    expect(existsSync('src-tauri/icons/icon.ico')).toBe(true)
+    expect(existsSync('src-tauri/icons/icon.png')).toBe(true)
   })
 })

@@ -488,14 +488,10 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&show, &start_all, &stop_all, &quit])?;
 
-    // 与原 Electron 占位图标一致：无外部资产的 16×16 绿色图标。
-    let mut rgba = Vec::with_capacity(16 * 16 * 4);
-    for _ in 0..(16 * 16) {
-        rgba.extend_from_slice(&[46, 204, 113, 255]);
-    }
+    let icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
 
     TrayIconBuilder::with_id(MAIN_TRAY)
-        .icon(Image::new_owned(rgba, 16, 16))
+        .icon(icon)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("Java 进程管理器")
