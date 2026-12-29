@@ -17,15 +17,22 @@ use axum::{
     response::Response,
     Router,
 };
+use hyper::body::Incoming;
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder,
+    service::TowerToHyperService,
+};
 use percent_encoding::percent_decode_str;
 use serde_json::{json, Value};
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc, watch},
-    task::JoinHandle,
-    time::{interval_at, Instant, MissedTickBehavior},
+    task::{JoinHandle, JoinSet},
+    time::{interval_at, timeout, Instant, MissedTickBehavior},
 };
 use tokio_stream::wrappers::ReceiverStream;
+use tower::ServiceExt;
 
 use crate::{
     contracts::WebInfo,
@@ -36,6 +43,7 @@ use crate::{
 const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const MAX_JSON_BODY: usize = 1024 * 1024;
 const SSE_HEARTBEAT: Duration = Duration::from_secs(15);
+const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// Dependency boundary implemented by `AppState` during application assembly.
 #[async_trait]
@@ -57,6 +65,7 @@ pub trait WebBackend: Send + Sync + 'static {
 
 struct RunningServer {
     shutdown: watch::Sender<bool>,
+    force_shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -98,7 +107,7 @@ impl WebHost {
             self.backend.set_web_info(WebInfo {
                 enabled: false,
                 port: configured_port,
-                url: String::new(),
+                url: web_url(configured_port),
                 error: None,
             });
             return Ok(());
@@ -113,7 +122,7 @@ impl WebHost {
                 self.backend.set_web_info(WebInfo {
                     enabled: false,
                     port: configured_port,
-                    url: String::new(),
+                    url: web_url(configured_port),
                     error: Some(message.clone()),
                 });
                 return Err(internal_error(message));
@@ -129,6 +138,7 @@ impl WebHost {
             .clone()
             .unwrap_or_else(|| self.backend.web_root());
         let (shutdown, _) = watch::channel(false);
+        let (force_shutdown, _) = watch::channel(false);
         let state = Arc::new(RouterState {
             backend: self.backend.clone(),
             root,
@@ -138,48 +148,74 @@ impl WebHost {
             .fallback(route)
             .layer(middleware::from_fn(security_check))
             .with_state(state);
-        let mut server_shutdown = shutdown.subscribe();
-        let task = tokio::spawn(async move {
-            let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-                let _ = server_shutdown.changed().await;
-            });
-            if let Err(error) = server.await {
-                eprintln!("Web server failed: {error}");
-            }
+        let task = tokio::spawn(run_server(
+            listener,
+            app,
+            shutdown.clone(),
+            force_shutdown.clone(),
+        ));
+        *slot = Some(RunningServer {
+            shutdown,
+            force_shutdown,
+            task,
         });
-        *slot = Some(RunningServer { shutdown, task });
 
         self.backend.set_web_info(WebInfo {
             enabled: true,
             port: actual_port,
-            url: format!("http://{HOST}:{actual_port}"),
+            url: web_url(actual_port),
             error: None,
         });
         Ok(())
     }
 
     pub async fn stop(&self) -> AppResult<()> {
-        let running = self.running.lock().await.take();
-        let result = match running {
+        // Keep the lifecycle lock until status is final: a later start cannot race this stop.
+        let mut slot = self.running.lock().await;
+        let result = match slot.take() {
             Some(running) => stop_server(running).await,
             None => Ok(()),
         };
+        let configured_port = self.backend.web_port();
         self.backend.set_web_info(WebInfo {
             enabled: false,
-            port: self.info().port,
-            url: String::new(),
+            port: configured_port,
+            url: web_url(configured_port),
             error: None,
         });
+        drop(slot);
         result
     }
 }
 
 async fn stop_server(running: RunningServer) -> AppResult<()> {
-    running.shutdown.send_replace(true);
-    running
-        .task
-        .await
-        .map_err(|error| internal_error(format!("Web server task failed during stop: {error}")))
+    let RunningServer {
+        shutdown,
+        force_shutdown,
+        mut task,
+    } = running;
+    shutdown.send_replace(true);
+    match timeout(STOP_GRACE, &mut task).await {
+        Ok(result) => result.map_err(|error| {
+            internal_error(format!("Web server task failed during stop: {error}"))
+        }),
+        Err(_) => {
+            // Dropping the server also drops its JoinSet, aborting every connection task.
+            force_shutdown.send_replace(true);
+            task.abort();
+            match task.await {
+                Ok(()) => Ok(()),
+                Err(error) if error.is_cancelled() => Ok(()),
+                Err(error) => Err(internal_error(format!(
+                    "Web server task failed during forced stop: {error}"
+                ))),
+            }
+        }
+    }
+}
+
+fn web_url(port: u16) -> String {
+    format!("http://{HOST}:{port}")
 }
 
 fn internal_error(message: String) -> AppError {
@@ -187,6 +223,91 @@ fn internal_error(message: String) -> AppError {
         code: IpcErrorCode::Internal,
         message,
         details: None,
+    }
+}
+
+async fn run_server(
+    listener: TcpListener,
+    app: Router,
+    shutdown: watch::Sender<bool>,
+    force_shutdown: watch::Sender<bool>,
+) {
+    let mut server_shutdown = shutdown.subscribe();
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = server_shutdown.changed() => break,
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _)) => {
+                        connections.spawn(serve_connection(
+                            stream,
+                            app.clone(),
+                            shutdown.clone(),
+                            force_shutdown.clone(),
+                        ));
+                    }
+                    Err(error) => {
+                        eprintln!("Web listener failed: {error}");
+                        break;
+                    }
+                }
+            }
+            result = connections.join_next(), if !connections.is_empty() => {
+                if let Some(Err(error)) = result {
+                    if !error.is_cancelled() {
+                        eprintln!("Web connection task failed: {error}");
+                    }
+                }
+            }
+        }
+    }
+    drop(listener);
+
+    // Graceful stop waits here; the outer two-second timeout owns forced cancellation.
+    while let Some(result) = connections.join_next().await {
+        if let Err(error) = result {
+            if !error.is_cancelled() {
+                eprintln!("Web connection task failed: {error}");
+            }
+        }
+    }
+}
+
+async fn serve_connection(
+    stream: TcpStream,
+    app: Router,
+    shutdown: watch::Sender<bool>,
+    force_shutdown: watch::Sender<bool>,
+) {
+    let service = app.map_request(|request: Request<Incoming>| request.map(Body::new));
+    let service = TowerToHyperService::new(service);
+    let builder = Builder::new(TokioExecutor::new());
+    let mut connection =
+        Box::pin(builder.serve_connection_with_upgrades(TokioIo::new(stream), service));
+    let mut shutdown = shutdown.subscribe();
+    let mut force_shutdown = force_shutdown.subscribe();
+
+    tokio::select! {
+        biased;
+        result = &mut connection => {
+            if let Err(error) = result {
+                eprintln!("Web connection failed: {error}");
+            }
+        }
+        _ = force_shutdown.changed() => {}
+        _ = shutdown.changed() => {
+            connection.as_mut().graceful_shutdown();
+            tokio::select! {
+                result = &mut connection => {
+                    if let Err(error) = result {
+                        eprintln!("Web connection failed during graceful stop: {error}");
+                    }
+                }
+                _ = force_shutdown.changed() => {}
+            }
+        }
     }
 }
 
@@ -382,15 +503,29 @@ fn mime_type(path: &Path) -> &'static str {
     }
 }
 
+async fn send_sse_frame(
+    sender: &mpsc::Sender<Result<Bytes, Infallible>>,
+    frame: Bytes,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    tokio::select! {
+        biased;
+        _ = shutdown.changed() => false,
+        result = sender.send(Ok(frame)) => result.is_ok(),
+    }
+}
+
 fn event_stream(state: Arc<RouterState>) -> Response {
     let mut events = state.backend.subscribe();
     let mut shutdown = state.shutdown.subscribe();
     let (sender, receiver) = mpsc::channel::<Result<Bytes, Infallible>>(16);
     tokio::spawn(async move {
-        if sender
-            .send(Ok(Bytes::from_static(b"retry: 3000\n\n")))
-            .await
-            .is_err()
+        if !send_sse_frame(
+            &sender,
+            Bytes::from_static(b"retry: 3000\n\n"),
+            &mut shutdown,
+        )
+        .await
         {
             return;
         }
@@ -401,7 +536,7 @@ fn event_stream(state: Arc<RouterState>) -> Response {
                 biased;
                 _ = shutdown.changed() => break,
                 _ = heartbeat.tick() => {
-                    if sender.send(Ok(Bytes::from_static(b":hb\n\n"))).await.is_err() {
+                    if !send_sse_frame(&sender, Bytes::from_static(b":hb\n\n"), &mut shutdown).await {
                         break;
                     }
                 }
@@ -417,7 +552,7 @@ fn event_stream(state: Arc<RouterState>) -> Response {
                                 }
                             }
                             frame.extend_from_slice(b"\n\n");
-                            if sender.send(Ok(Bytes::from(frame))).await.is_err() {
+                            if !send_sse_frame(&sender, Bytes::from(frame), &mut shutdown).await {
                                 break;
                             }
                         }
