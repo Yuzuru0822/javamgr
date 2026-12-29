@@ -26,8 +26,10 @@ use crate::{
 
 const DEFAULT_BUILD_COMMAND: &str = "clean package";
 const MAX_LINES: usize = 5_000;
+const MAX_LINE_BYTES: usize = 64 * 1024;
 const OUTPUT_BATCH_LINES: usize = 100;
 const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_KILL_TIMEOUT: Duration = Duration::from_millis(8_000);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -204,14 +206,19 @@ struct RunnerInner {
 }
 
 enum RegistryEntry {
-    Preparing,
+    Preparing(Arc<PreparingBuild>),
     Session(Arc<BuildSession>),
+}
+
+struct PreparingBuild {
+    cancel_requested: AtomicBool,
 }
 
 struct BuildSession {
     state: Mutex<SessionState>,
     pending_lines: Mutex<Vec<String>>,
     cancel_requested: AtomicBool,
+    cancellation_started: AtomicBool,
     fallback_kill: mpsc::UnboundedSender<()>,
     pid: Option<u32>,
     started: Instant,
@@ -262,24 +269,32 @@ impl BuildRunner {
     }
 
     pub async fn run(&self, project_id: &str) -> AppResult<BuildState> {
-        self.reserve(project_id)?;
-        match self.prepare(project_id).await {
+        let preparing = self.reserve(project_id)?;
+        match self.prepare(project_id, &preparing).await {
             Ok(prepared) => {
-                let state = prepared.session.state.lock().unwrap().snapshot();
+                let PreparedBuild {
+                    session,
+                    process,
+                    fallback_receiver,
+                } = prepared;
                 self.inner.registry.lock().unwrap().insert(
                     project_id.to_owned(),
-                    RegistryEntry::Session(prepared.session.clone()),
+                    RegistryEntry::Session(session.clone()),
                 );
-                let inner = self.inner.clone();
-                tokio::spawn(async move {
-                    drive_build(
-                        inner,
-                        prepared.session,
-                        prepared.process,
-                        prepared.fallback_receiver,
-                    )
-                    .await;
-                });
+                if let Some(process) = process {
+                    let cancelled_before_spawn = session.cancel_requested.load(Ordering::SeqCst);
+                    let inner = self.inner.clone();
+                    let running_session = session.clone();
+                    tokio::spawn(async move {
+                        drive_build(inner, running_session, process, fallback_receiver).await;
+                    });
+                    if cancelled_before_spawn {
+                        self.stop(project_id).await?;
+                    }
+                } else {
+                    finish_build(&self.inner, &session, -1);
+                }
+                let state = session.state.lock().unwrap().snapshot();
                 Ok(state)
             }
             Err(error) => {
@@ -289,10 +304,10 @@ impl BuildRunner {
         }
     }
 
-    fn reserve(&self, project_id: &str) -> AppResult<()> {
+    fn reserve(&self, project_id: &str) -> AppResult<Arc<PreparingBuild>> {
         let mut registry = self.inner.registry.lock().unwrap();
         let running = match registry.get(project_id) {
-            Some(RegistryEntry::Preparing) => true,
+            Some(RegistryEntry::Preparing(_)) => true,
             Some(RegistryEntry::Session(session)) => {
                 session.state.lock().unwrap().status == BuildStatus::Running
             }
@@ -304,11 +319,21 @@ impl BuildRunner {
                 "该项目正在构建中，请等待完成或先取消",
             ));
         }
-        registry.insert(project_id.to_owned(), RegistryEntry::Preparing);
-        Ok(())
+        let preparing = Arc::new(PreparingBuild {
+            cancel_requested: AtomicBool::new(false),
+        });
+        registry.insert(
+            project_id.to_owned(),
+            RegistryEntry::Preparing(preparing.clone()),
+        );
+        Ok(preparing)
     }
 
-    async fn prepare(&self, project_id: &str) -> AppResult<PreparedBuild> {
+    async fn prepare(
+        &self,
+        project_id: &str,
+        preparing: &Arc<PreparingBuild>,
+    ) -> AppResult<PreparedBuild> {
         let project = self
             .inner
             .catalog
@@ -388,10 +413,14 @@ impl BuildRunner {
             hide_window: true,
             verbatim_command: true,
         };
-        let process = self.inner.process_factory.spawn(spec).map_err(|error| {
-            app_error(IpcErrorCode::Internal, format!("构建进程启动失败：{error}"))
-        })?;
-        let pid = process.pid();
+        let process = if preparing.cancel_requested.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(self.inner.process_factory.spawn(spec).map_err(|error| {
+                app_error(IpcErrorCode::Internal, format!("构建进程启动失败：{error}"))
+            })?)
+        };
+        let pid = process.as_ref().and_then(|process| process.pid());
         let (fallback_sender, fallback_receiver) = mpsc::unbounded_channel();
         let session = Arc::new(BuildSession {
             state: Mutex::new(SessionState {
@@ -405,7 +434,8 @@ impl BuildRunner {
                 lines: VecDeque::with_capacity(MAX_LINES),
             }),
             pending_lines: Mutex::new(Vec::new()),
-            cancel_requested: AtomicBool::new(false),
+            cancel_requested: AtomicBool::new(preparing.cancel_requested.load(Ordering::SeqCst)),
+            cancellation_started: AtomicBool::new(false),
             fallback_kill: fallback_sender,
             pid,
             started: Instant::now(),
@@ -421,16 +451,22 @@ impl BuildRunner {
         let session = {
             let registry = self.inner.registry.lock().unwrap();
             match registry.get(project_id) {
+                Some(RegistryEntry::Preparing(preparing)) => {
+                    preparing.cancel_requested.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
                 Some(RegistryEntry::Session(session)) => Some(session.clone()),
-                _ => None,
+                None => None,
             }
         };
         let Some(session) = session else {
             return Ok(());
         };
-        if session.state.lock().unwrap().status != BuildStatus::Running
-            || session.cancel_requested.swap(true, Ordering::SeqCst)
-        {
+        if session.state.lock().unwrap().status != BuildStatus::Running {
+            return Ok(());
+        }
+        session.cancel_requested.store(true, Ordering::SeqCst);
+        if session.cancellation_started.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
 
@@ -466,8 +502,14 @@ impl BuildRunner {
 
 struct PreparedBuild {
     session: Arc<BuildSession>,
-    process: Box<dyn BuildProcess>,
+    process: Option<Box<dyn BuildProcess>>,
     fallback_receiver: mpsc::UnboundedReceiver<()>,
+}
+
+struct DrainControl<'a> {
+    process: &'a mut Box<dyn BuildProcess>,
+    fallback_receiver: &'a mut mpsc::UnboundedReceiver<()>,
+    deadline: tokio::time::Instant,
 }
 
 /// Explicit buildDir wins; otherwise target/foo.jar means the Maven root above target.
@@ -521,7 +563,9 @@ pub fn build_command_line(project: &Project, maven: &Maven, maven_script: &Path)
 }
 
 fn quote_argument(argument: &str) -> String {
-    if argument.chars().any(char::is_whitespace) {
+    if argument.chars().any(|character| {
+        character.is_whitespace() || matches!(character, '&' | '|' | '<' | '>' | '^')
+    }) {
         format!("\"{argument}\"")
     } else {
         argument.to_owned()
@@ -594,7 +638,8 @@ async fn drive_build(
     let mut stderr_open = true;
     let mut stdout_buffer = [0_u8; 8_192];
     let mut stderr_buffer = [0_u8; 8_192];
-    let mut pending_bytes = Vec::new();
+    let mut stdout_pending = LineBuffer::default();
+    let mut stderr_pending = LineBuffer::default();
     let mut flush_timer = tokio::time::interval(OUTPUT_FLUSH_INTERVAL);
     flush_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     flush_timer.tick().await;
@@ -603,10 +648,10 @@ async fn drive_build(
         tokio::select! {
             result = process.wait() => break result,
             result = stdout.read(&mut stdout_buffer), if stdout_open => {
-                handle_read(&inner, &session, result, &stdout_buffer, &mut stdout_open, &mut pending_bytes, "stdout");
+                handle_read(&inner, &session, result, &stdout_buffer, &mut stdout_open, &mut stdout_pending, "stdout");
             }
             result = stderr.read(&mut stderr_buffer), if stderr_open => {
-                handle_read(&inner, &session, result, &stderr_buffer, &mut stderr_open, &mut pending_bytes, "stderr");
+                handle_read(&inner, &session, result, &stderr_buffer, &mut stderr_open, &mut stderr_pending, "stderr");
             }
             Some(()) = fallback_receiver.recv() => {
                 let _ = process.start_kill();
@@ -622,16 +667,37 @@ async fn drive_build(
             format!("[javamgr] 构建进程等待失败：{error}"),
         );
     }
-    if stdout_open {
-        drain_output(&inner, &session, &mut stdout, &mut pending_bytes, "stdout").await;
+    let mut drain_control = DrainControl {
+        process: &mut process,
+        fallback_receiver: &mut fallback_receiver,
+        deadline: tokio::time::Instant::now() + OUTPUT_DRAIN_TIMEOUT,
+    };
+    let stdout_drained = !stdout_open
+        || drain_output(
+            &inner,
+            &session,
+            &mut stdout,
+            &mut stdout_pending,
+            "stdout",
+            &mut drain_control,
+        )
+        .await;
+    if stdout_drained && stderr_open {
+        drain_output(
+            &inner,
+            &session,
+            &mut stderr,
+            &mut stderr_pending,
+            "stderr",
+            &mut drain_control,
+        )
+        .await;
     }
-    if stderr_open {
-        drain_output(&inner, &session, &mut stderr, &mut pending_bytes, "stderr").await;
-    }
-    if !pending_bytes.is_empty() {
-        let line = decode_line(&pending_bytes);
-        pending_bytes.clear();
-        push_line(&inner, &session, line);
+    for pending_bytes in [&mut stdout_pending, &mut stderr_pending] {
+        let remaining = pending_bytes.take_remaining();
+        if !remaining.is_empty() {
+            push_line(&inner, &session, decode_line(&remaining));
+        }
     }
 
     let exit_code = match exit {
@@ -647,7 +713,7 @@ fn handle_read(
     result: io::Result<usize>,
     bytes: &[u8],
     open: &mut bool,
-    pending_bytes: &mut Vec<u8>,
+    pending_bytes: &mut LineBuffer,
     stream_name: &str,
 ) {
     match result {
@@ -668,22 +734,68 @@ async fn drain_output(
     inner: &RunnerInner,
     session: &Arc<BuildSession>,
     reader: &mut Box<dyn AsyncRead + Unpin + Send>,
-    pending_bytes: &mut Vec<u8>,
+    pending_bytes: &mut LineBuffer,
     stream_name: &str,
-) {
+    control: &mut DrainControl<'_>,
+) -> bool {
     let mut buffer = [0_u8; 8_192];
     loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) => break,
-            Ok(count) => absorb_bytes(inner, session, pending_bytes, &buffer[..count]),
-            Err(error) => {
+        tokio::select! {
+            result = reader.read(&mut buffer) => {
+                match result {
+                    Ok(0) => return true,
+                    Ok(count) => absorb_bytes(inner, session, pending_bytes, &buffer[..count]),
+                    Err(error) => {
+                        push_line(
+                            inner,
+                            session,
+                            format!("[javamgr] 读取构建 {stream_name} 失败：{error}"),
+                        );
+                        return true;
+                    }
+                }
+            }
+            Some(()) = control.fallback_receiver.recv() => {
+                let _ = control.process.start_kill();
+            }
+            _ = tokio::time::sleep_until(control.deadline) => {
                 push_line(
                     inner,
                     session,
-                    format!("[javamgr] 读取构建 {stream_name} 失败：{error}"),
+                    format!(
+                        "[javamgr] 构建 {stream_name} 在进程退出后仍被占用，停止等待残留输出"
+                    ),
                 );
-                break;
+                return false;
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct LineBuffer {
+    bytes: Vec<u8>,
+    consumed: usize,
+    suppress_empty_line: bool,
+}
+
+impl LineBuffer {
+    fn take_remaining(&mut self) -> Vec<u8> {
+        let remaining = self.bytes[self.consumed..].to_vec();
+        self.bytes.clear();
+        self.consumed = 0;
+        self.suppress_empty_line = false;
+        remaining
+    }
+
+    fn compact(&mut self) {
+        if self.consumed == self.bytes.len() {
+            self.bytes.clear();
+            self.consumed = 0;
+        } else if self.consumed >= MAX_LINE_BYTES && self.consumed * 2 >= self.bytes.len() {
+            self.bytes.copy_within(self.consumed.., 0);
+            self.bytes.truncate(self.bytes.len() - self.consumed);
+            self.consumed = 0;
         }
     }
 }
@@ -691,17 +803,59 @@ async fn drain_output(
 fn absorb_bytes(
     inner: &RunnerInner,
     session: &Arc<BuildSession>,
-    pending_bytes: &mut Vec<u8>,
+    pending_bytes: &mut LineBuffer,
     bytes: &[u8],
 ) {
-    pending_bytes.extend_from_slice(bytes);
-    while let Some(newline) = pending_bytes.iter().position(|byte| *byte == b'\n') {
-        let mut raw: Vec<u8> = pending_bytes.drain(..=newline).collect();
-        raw.pop();
-        if raw.last() == Some(&b'\r') {
-            raw.pop();
+    pending_bytes.bytes.extend_from_slice(bytes);
+    loop {
+        pending_bytes.compact();
+        let newline = pending_bytes.bytes[pending_bytes.consumed..]
+            .iter()
+            .take(MAX_LINE_BYTES + 1)
+            .position(|byte| *byte == b'\n')
+            .map(|position| pending_bytes.consumed + position);
+        if let Some(newline) = newline {
+            let mut raw = pending_bytes.bytes[pending_bytes.consumed..newline].to_vec();
+            pending_bytes.consumed = newline + 1;
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+            let suppress = raw.is_empty() && pending_bytes.suppress_empty_line;
+            pending_bytes.suppress_empty_line = false;
+            if !suppress {
+                push_line(inner, session, decode_line(&raw));
+            }
+            continue;
         }
-        push_line(inner, session, decode_line(&raw));
+        if pending_bytes.bytes.len() - pending_bytes.consumed >= MAX_LINE_BYTES {
+            let chunk_length = bounded_chunk_length(
+                &pending_bytes.bytes
+                    [pending_bytes.consumed..pending_bytes.consumed + MAX_LINE_BYTES],
+            );
+            let end = pending_bytes.consumed + chunk_length;
+            let raw = pending_bytes.bytes[pending_bytes.consumed..end].to_vec();
+            pending_bytes.consumed = end;
+            pending_bytes.suppress_empty_line = true;
+            push_line(inner, session, decode_line(&raw));
+            continue;
+        }
+        break;
+    }
+    pending_bytes.compact();
+}
+
+fn bounded_chunk_length(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(error) if error.error_len().is_none() && error.valid_up_to() > 0 => error.valid_up_to(),
+        Err(_) => {
+            let (decoded, _, had_errors) = encoding_rs::GBK.decode(bytes);
+            if had_errors && decoded.ends_with(char::REPLACEMENT_CHARACTER) {
+                bytes.len() - 1
+            } else {
+                bytes.len()
+            }
+        }
     }
 }
 

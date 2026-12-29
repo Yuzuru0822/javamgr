@@ -2,7 +2,10 @@ use std::{
     collections::HashMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -21,7 +24,7 @@ use java_mgr::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWriteExt},
-    sync::{broadcast, oneshot},
+    sync::{broadcast, oneshot, Notify},
     time::timeout,
 };
 
@@ -115,12 +118,39 @@ impl BuildCatalog for FakeCatalog {
     }
 }
 
+struct BlockingCatalog {
+    inner: FakeCatalog,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+    block_first: AtomicBool,
+}
+
+#[async_trait]
+impl BuildCatalog for BlockingCatalog {
+    async fn get_project(&self, project_id: &str) -> AppResult<Option<Project>> {
+        if self.block_first.swap(false, Ordering::SeqCst) {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.get_project(project_id).await
+    }
+
+    async fn get_jdk(&self, jdk_id: &str) -> AppResult<Option<Jdk>> {
+        self.inner.get_jdk(jdk_id).await
+    }
+
+    async fn get_maven(&self, maven_id: &str) -> AppResult<Option<Maven>> {
+        self.inner.get_maven(maven_id).await
+    }
+}
+
 #[derive(Clone)]
 struct FakeChildHandle {
     stdout: Arc<tokio::sync::Mutex<tokio::io::DuplexStream>>,
     stderr: Arc<tokio::sync::Mutex<tokio::io::DuplexStream>>,
     exit: Arc<Mutex<Option<oneshot::Sender<i32>>>>,
     killed: Arc<Mutex<bool>>,
+    wait_completed: Arc<Mutex<bool>>,
 }
 
 impl FakeChildHandle {
@@ -135,6 +165,10 @@ impl FakeChildHandle {
     async fn exit(&self, code: i32) {
         self.stdout.lock().await.shutdown().await.unwrap();
         self.stderr.lock().await.shutdown().await.unwrap();
+        self.signal_exit(code);
+    }
+
+    fn signal_exit(&self, code: i32) {
         if let Some(sender) = self.exit.lock().unwrap().take() {
             let _ = sender.send(code);
         }
@@ -142,6 +176,10 @@ impl FakeChildHandle {
 
     fn fallback_kill_called(&self) -> bool {
         *self.killed.lock().unwrap()
+    }
+
+    fn wait_completed(&self) -> bool {
+        *self.wait_completed.lock().unwrap()
     }
 }
 
@@ -151,6 +189,7 @@ struct FakeProcess {
     stderr: Option<tokio::io::DuplexStream>,
     exit: oneshot::Receiver<i32>,
     killed: Arc<Mutex<bool>>,
+    wait_completed: Arc<Mutex<bool>>,
 }
 
 #[async_trait]
@@ -172,10 +211,11 @@ impl BuildProcess for FakeProcess {
     }
 
     async fn wait(&mut self) -> io::Result<Option<i32>> {
-        (&mut self.exit)
+        let code = (&mut self.exit)
             .await
-            .map(Some)
-            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))
+            .map_err(|error| io::Error::new(io::ErrorKind::BrokenPipe, error))?;
+        *self.wait_completed.lock().unwrap() = true;
+        Ok(Some(code))
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
@@ -208,11 +248,13 @@ impl BuildProcessFactory for FakeProcessFactory {
         let (stderr_writer, stderr_reader) = tokio::io::duplex(64 * 1024);
         let (exit_sender, exit_receiver) = oneshot::channel();
         let killed = Arc::new(Mutex::new(false));
+        let wait_completed = Arc::new(Mutex::new(false));
         self.children.lock().unwrap().push(FakeChildHandle {
             stdout: Arc::new(tokio::sync::Mutex::new(stdout_writer)),
             stderr: Arc::new(tokio::sync::Mutex::new(stderr_writer)),
             exit: Arc::new(Mutex::new(Some(exit_sender))),
             killed: killed.clone(),
+            wait_completed: wait_completed.clone(),
         });
         Ok(Box::new(FakeProcess {
             pid,
@@ -220,6 +262,7 @@ impl BuildProcessFactory for FakeProcessFactory {
             stderr: Some(stderr_reader),
             exit: exit_receiver,
             killed,
+            wait_completed,
         }))
     }
 }
@@ -362,6 +405,24 @@ fn command_line_quotes_paths_and_honors_default_goals() {
     );
 }
 
+#[test]
+fn command_line_quotes_cmd_metacharacters_in_maven_paths() {
+    for metacharacter in ['&', '|', '<', '>', '^'] {
+        let mut maven = maven(Path::new(r"D:\Maven"));
+        maven.settings_path = Some(format!(r"D:\set{metacharacter}tings.xml"));
+        maven.local_repo_path = Some(format!(r"D:\re{metacharacter}po"));
+
+        let command =
+            build_command_line(&project("p1"), &maven, Path::new(r"D:\Maven\bin\mvn.cmd"));
+
+        assert!(command.contains(&format!("-s \"{}\"", maven.settings_path.unwrap())));
+        assert!(command.contains(&format!(
+            "\"-Dmaven.repo.local={}\"",
+            maven.local_repo_path.unwrap()
+        )));
+    }
+}
+
 #[tokio::test]
 async fn run_spawns_hidden_cmd_with_maven_arguments_and_jdk_environment() {
     let temp = tempfile::tempdir().unwrap();
@@ -410,6 +471,52 @@ async fn project_environment_overrides_jdk_and_inherited_path() {
     assert_eq!(specs[0].env.get("PATH").unwrap(), r"D:\custom-bin");
     harness.processes.child(0).exit(0).await;
     wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+}
+
+#[tokio::test]
+async fn stop_during_blocked_catalog_cancels_before_spawn() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(BlockingCatalog {
+        inner: FakeCatalog::new(vec![project("p1")], fake_maven_home(temp.path())),
+        entered: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        block_first: AtomicBool::new(true),
+    });
+    let processes = Arc::new(FakeProcessFactory::default());
+    let killer = Arc::new(FakeTreeKiller::default());
+    let runner = BuildRunner::new(
+        catalog.clone(),
+        EventBus::new(32),
+        processes.clone(),
+        killer.clone(),
+    );
+    let running = {
+        let runner = runner.clone();
+        tokio::spawn(async move { runner.run("p1").await })
+    };
+    timeout(Duration::from_secs(2), catalog.entered.notified())
+        .await
+        .unwrap();
+
+    runner.stop("p1").await.unwrap();
+    catalog.release.notify_one();
+    let state = running.await.unwrap().unwrap();
+
+    if !processes.specs().is_empty() {
+        processes.child(0).exit(0).await;
+    }
+    assert_eq!(state.status, BuildStatus::Cancelled);
+    assert!(processes.specs().is_empty());
+    assert!(killer.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        runner.get_state("p1").unwrap().status,
+        BuildStatus::Cancelled
+    );
+    let rerun = runner.run("p1").await.unwrap();
+    assert_eq!(rerun.status, BuildStatus::Running);
+    assert_eq!(processes.specs().len(), 1);
+    processes.child(0).exit(0).await;
+    wait_for_state(&runner, "p1", BuildStatus::Success).await;
 }
 
 #[tokio::test]
@@ -473,6 +580,62 @@ async fn joins_chunked_stdout_and_stderr_and_decodes_gbk() {
 }
 
 #[tokio::test]
+async fn stdout_partial_line_does_not_join_stderr_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+
+    child.write_stdout(b"foo").await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    child.write_stderr(b"bar\n").await;
+    spin_until(|| {
+        harness
+            .runner
+            .get_state("p1")
+            .is_some_and(|state| !state.lines.is_empty())
+    })
+    .await;
+    child.write_stdout(b"\n").await;
+    child.exit(0).await;
+
+    let state = wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+    assert!(state.lines.contains(&"foo".to_owned()));
+    assert!(state.lines.contains(&"bar".to_owned()));
+    assert!(!state.lines.contains(&"foobar".to_owned()));
+}
+
+#[tokio::test]
+async fn stderr_partial_line_does_not_join_stdout_line() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+
+    child.write_stderr(b"foo").await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    child.write_stdout(b"bar\n").await;
+    spin_until(|| {
+        harness
+            .runner
+            .get_state("p1")
+            .is_some_and(|state| !state.lines.is_empty())
+    })
+    .await;
+    child.write_stderr(b"\n").await;
+    child.exit(0).await;
+
+    let state = wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+    assert!(state.lines.contains(&"foo".to_owned()));
+    assert!(state.lines.contains(&"bar".to_owned()));
+    assert!(!state.lines.contains(&"foobar".to_owned()));
+}
+
+#[tokio::test]
 async fn flushes_one_hundred_lines_immediately() {
     let temp = tempfile::tempdir().unwrap();
     let mut harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
@@ -519,6 +682,97 @@ async fn flushes_a_partial_batch_after_two_hundred_milliseconds() {
     assert_eq!(output.lines, vec!["timer line"]);
     child.exit(0).await;
     wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+}
+
+#[tokio::test]
+async fn unterminated_long_line_is_emitted_in_bounded_chunks() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+    let mut input = vec![b'x'; 70_123];
+    input.push(b'\n');
+
+    child.write_stdout(&input).await;
+    child.exit(0).await;
+
+    let state = wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+    let long_line_chunks = state
+        .lines
+        .iter()
+        .filter(|line| line.starts_with('x'))
+        .collect::<Vec<_>>();
+    assert_eq!(long_line_chunks.len(), 2);
+    assert_eq!(long_line_chunks[0].len(), 64 * 1024);
+    assert_eq!(long_line_chunks[1].len(), 70_123 - 64 * 1024);
+    assert_eq!(
+        long_line_chunks
+            .iter()
+            .map(|line| line.len())
+            .sum::<usize>(),
+        70_123
+    );
+}
+
+#[tokio::test]
+async fn long_utf8_multibyte_line_preserves_character_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+    let source = "中".repeat(21_846);
+    let mut input = source.as_bytes().to_vec();
+    input.push(b'\n');
+
+    child.write_stdout(&input).await;
+    child.exit(0).await;
+
+    let state = wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+    let chunks = state
+        .lines
+        .iter()
+        .filter(|line| line.chars().all(|character| character == '中'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        chunks.iter().map(|line| line.as_str()).collect::<String>(),
+        source
+    );
+    assert_eq!(chunks[0].len(), 65_535);
+    assert_eq!(chunks[1].len(), 3);
+}
+
+#[tokio::test]
+async fn long_gbk_multibyte_line_preserves_character_boundaries() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+    let source = format!("a{}", "构".repeat(32_768));
+    let (encoded, _, _) = encoding_rs::GBK.encode(&source);
+    let mut input = encoded.into_owned();
+    input.push(b'\n');
+
+    child.write_stdout(&input).await;
+    child.exit(0).await;
+
+    let state = wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+    let chunks = state
+        .lines
+        .iter()
+        .filter(|line| {
+            !line.is_empty()
+                && line
+                    .chars()
+                    .all(|character| character == 'a' || character == '构')
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        chunks.iter().map(|line| line.as_str()).collect::<String>(),
+        source
+    );
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].chars().count(), 32_768);
+    assert_eq!(chunks[1].chars().count(), 1);
 }
 
 #[tokio::test]
@@ -586,6 +840,62 @@ async fn stop_falls_back_to_killing_the_child_when_tree_kill_fails() {
     spin_until(|| processes.child(0).fallback_kill_called()).await;
     processes.child(0).exit(1).await;
     wait_for_state(&runner, "p1", BuildStatus::Cancelled).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn exited_process_with_open_inherited_pipes_times_out_and_can_rerun() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+
+    child.signal_exit(0);
+    spin_until(|| child.wait_completed()).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+
+    let state = harness.runner.get_state("p1").unwrap();
+    assert_eq!(state.status, BuildStatus::Success);
+    let rerun = harness.runner.run("p1").await.unwrap();
+    assert_eq!(rerun.status, BuildStatus::Running);
+    harness.processes.child(1).exit(0).await;
+    wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_fallback_is_received_while_draining_open_pipes() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(FakeCatalog::new(
+        vec![project("p1")],
+        fake_maven_home(temp.path()),
+    ));
+    let processes = Arc::new(FakeProcessFactory::default());
+    let killer = Arc::new(FakeTreeKiller {
+        calls: Arc::new(Mutex::new(vec![])),
+        fail: true,
+    });
+    let runner = BuildRunner::new(catalog, EventBus::new(32), processes.clone(), killer);
+    runner.run("p1").await.unwrap();
+    let child = processes.child(0);
+    child.signal_exit(1);
+    spin_until(|| child.wait_completed()).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    runner.stop("p1").await.unwrap();
+
+    spin_until(|| child.fallback_kill_called()).await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        runner.get_state("p1").unwrap().status,
+        BuildStatus::Cancelled
+    );
+    let rerun = runner.run("p1").await.unwrap();
+    assert_eq!(rerun.status, BuildStatus::Running);
+    processes.child(1).exit(0).await;
+    wait_for_state(&runner, "p1", BuildStatus::Success).await;
 }
 
 #[tokio::test]
