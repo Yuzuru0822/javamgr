@@ -506,6 +506,19 @@ fn app_error_matches_the_structured_ipc_error_shape() {
 }
 
 #[test]
+fn app_error_round_trips_explicit_null_details() {
+    let expected = json!({
+        "code": "INTERNAL",
+        "message": "failed",
+        "details": null
+    });
+    let decoded: AppError = serde_json::from_value(expected.clone()).unwrap();
+
+    assert_eq!(decoded.details, Some(Value::Null));
+    assert_eq!(serde_json::to_value(decoded).unwrap(), expected);
+}
+
+#[test]
 fn event_channel_names_match_the_legacy_contract() {
     assert_eq!(
         [
