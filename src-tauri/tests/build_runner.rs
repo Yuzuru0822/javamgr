@@ -151,6 +151,8 @@ struct FakeChildHandle {
     exit: Arc<Mutex<Option<oneshot::Sender<i32>>>>,
     killed: Arc<Mutex<bool>>,
     wait_completed: Arc<Mutex<bool>>,
+    kill_attempts: Arc<Mutex<u32>>,
+    kill_failures_remaining: Arc<Mutex<u32>>,
 }
 
 impl FakeChildHandle {
@@ -163,9 +165,17 @@ impl FakeChildHandle {
     }
 
     async fn exit(&self, code: i32) {
-        self.stdout.lock().await.shutdown().await.unwrap();
-        self.stderr.lock().await.shutdown().await.unwrap();
+        self.close_stdout().await;
+        self.close_stderr().await;
         self.signal_exit(code);
+    }
+
+    async fn close_stdout(&self) {
+        self.stdout.lock().await.shutdown().await.unwrap();
+    }
+
+    async fn close_stderr(&self) {
+        self.stderr.lock().await.shutdown().await.unwrap();
     }
 
     fn signal_exit(&self, code: i32) {
@@ -176,6 +186,14 @@ impl FakeChildHandle {
 
     fn fallback_kill_called(&self) -> bool {
         *self.killed.lock().unwrap()
+    }
+
+    fn fallback_kill_attempts(&self) -> u32 {
+        *self.kill_attempts.lock().unwrap()
+    }
+
+    fn fail_fallback_kills(&self, count: u32) {
+        *self.kill_failures_remaining.lock().unwrap() = count;
     }
 
     fn wait_completed(&self) -> bool {
@@ -190,6 +208,8 @@ struct FakeProcess {
     exit: oneshot::Receiver<i32>,
     killed: Arc<Mutex<bool>>,
     wait_completed: Arc<Mutex<bool>>,
+    kill_attempts: Arc<Mutex<u32>>,
+    kill_failures_remaining: Arc<Mutex<u32>>,
 }
 
 #[async_trait]
@@ -219,6 +239,12 @@ impl BuildProcess for FakeProcess {
     }
 
     fn start_kill(&mut self) -> io::Result<()> {
+        *self.kill_attempts.lock().unwrap() += 1;
+        let mut failures = self.kill_failures_remaining.lock().unwrap();
+        if *failures > 0 {
+            *failures -= 1;
+            return Err(io::Error::other("fake start_kill failure"));
+        }
         *self.killed.lock().unwrap() = true;
         Ok(())
     }
@@ -249,12 +275,16 @@ impl BuildProcessFactory for FakeProcessFactory {
         let (exit_sender, exit_receiver) = oneshot::channel();
         let killed = Arc::new(Mutex::new(false));
         let wait_completed = Arc::new(Mutex::new(false));
+        let kill_attempts = Arc::new(Mutex::new(0));
+        let kill_failures_remaining = Arc::new(Mutex::new(0));
         self.children.lock().unwrap().push(FakeChildHandle {
             stdout: Arc::new(tokio::sync::Mutex::new(stdout_writer)),
             stderr: Arc::new(tokio::sync::Mutex::new(stderr_writer)),
             exit: Arc::new(Mutex::new(Some(exit_sender))),
             killed: killed.clone(),
             wait_completed: wait_completed.clone(),
+            kill_attempts: kill_attempts.clone(),
+            kill_failures_remaining: kill_failures_remaining.clone(),
         });
         Ok(Box::new(FakeProcess {
             pid,
@@ -263,6 +293,8 @@ impl BuildProcessFactory for FakeProcessFactory {
             exit: exit_receiver,
             killed,
             wait_completed,
+            kill_attempts,
+            kill_failures_remaining,
         }))
     }
 }
@@ -421,6 +453,23 @@ fn command_line_quotes_cmd_metacharacters_in_maven_paths() {
             maven.local_repo_path.unwrap()
         )));
     }
+}
+
+#[test]
+fn command_line_escapes_percent_expansion_in_maven_paths() {
+    let mut maven = maven(Path::new(r"D:\Maven"));
+    maven.settings_path = Some(r"D:\set%VAR%tings.xml".to_owned());
+    maven.local_repo_path = Some(r"D:\re%OTHER%po".to_owned());
+    let command = build_command_line(&project("p1"), &maven, Path::new(r"D:\Maven\bin\mvn.cmd"));
+    assert!(command.contains(r"-s D:\set^%VAR^%tings.xml"));
+    assert!(command.contains(r"-Dmaven.repo.local=D:\re^%OTHER^%po"));
+    assert!(!command.contains("%VAR%"));
+    assert!(!command.contains("%OTHER%"));
+
+    maven.settings_path = Some(r"D:\My Settings\set%VAR%tings.xml".to_owned());
+    let command = build_command_line(&project("p1"), &maven, Path::new(r"D:\Maven %MVN%\mvn.cmd"));
+    assert!(command.starts_with("\"D:\\Maven \"^%\"MVN\"^%\"\\mvn.cmd\""));
+    assert!(command.contains("-s \"D:\\My Settings\\set\"^%\"VAR\"^%\"tings.xml\""));
 }
 
 #[tokio::test]
@@ -843,6 +892,62 @@ async fn stop_falls_back_to_killing_the_child_when_tree_kill_fails() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn failed_fallback_kill_is_logged_retryable_and_cancel_wait_is_supervised() {
+    let temp = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(FakeCatalog::new(
+        vec![project("p1")],
+        fake_maven_home(temp.path()),
+    ));
+    let processes = Arc::new(FakeProcessFactory::default());
+    let killer = Arc::new(FakeTreeKiller {
+        calls: Arc::new(Mutex::new(vec![])),
+        fail: true,
+    });
+    let runner = BuildRunner::new(
+        catalog,
+        EventBus::new(64),
+        processes.clone(),
+        killer.clone(),
+    );
+    runner.run("p1").await.unwrap();
+    let child = processes.child(0);
+    child.fail_fallback_kills(1);
+
+    runner.stop("p1").await.unwrap();
+    spin_until(|| child.fallback_kill_attempts() == 1).await;
+    spin_until(|| {
+        runner.get_state("p1").is_some_and(|state| {
+            state
+                .lines
+                .iter()
+                .any(|line| line.contains("直接终止构建进程失败"))
+        })
+    })
+    .await;
+
+    runner.stop("p1").await.unwrap();
+    spin_until(|| child.fallback_kill_attempts() == 2).await;
+    assert_eq!(killer.calls.lock().unwrap().len(), 2);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    tokio::task::yield_now().await;
+
+    assert_eq!(
+        runner.get_state("p1").unwrap().status,
+        BuildStatus::Cancelled
+    );
+    assert!(runner
+        .get_state("p1")
+        .unwrap()
+        .lines
+        .iter()
+        .any(|line| line.contains("取消构建等待超时")));
+    let rerun = runner.run("p1").await.unwrap();
+    assert_eq!(rerun.status, BuildStatus::Running);
+    processes.child(1).exit(0).await;
+    wait_for_state(&runner, "p1", BuildStatus::Success).await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn exited_process_with_open_inherited_pipes_times_out_and_can_rerun() {
     let temp = tempfile::tempdir().unwrap();
     let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
@@ -860,6 +965,26 @@ async fn exited_process_with_open_inherited_pipes_times_out_and_can_rerun() {
     assert_eq!(rerun.status, BuildStatus::Running);
     harness.processes.child(1).exit(0).await;
     wait_for_state(&harness.runner, "p1", BuildStatus::Success).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_reads_completed_stderr_while_stdout_stays_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let harness = harness(vec![project("p1")], fake_maven_home(temp.path()));
+    harness.runner.run("p1").await.unwrap();
+    let child = harness.processes.child(0);
+    child.signal_exit(0);
+    spin_until(|| child.wait_completed()).await;
+
+    child.write_stderr(b"stderr-after-exit\n").await;
+    child.close_stderr().await;
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::task::yield_now().await;
+
+    let state = harness.runner.get_state("p1").unwrap();
+    assert_eq!(state.status, BuildStatus::Success);
+    assert!(state.lines.contains(&"stderr-after-exit".to_owned()));
+    assert!(state.lines.iter().any(|line| line.contains("stdout")));
 }
 
 #[tokio::test(start_paused = true)]

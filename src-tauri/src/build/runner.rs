@@ -31,6 +31,7 @@ const OUTPUT_BATCH_LINES: usize = 100;
 const OUTPUT_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CANCEL_KILL_TIMEOUT: Duration = Duration::from_millis(8_000);
+const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -214,12 +215,18 @@ struct PreparingBuild {
     cancel_requested: AtomicBool,
 }
 
+#[derive(Clone, Copy)]
+enum CancellationCommand {
+    Supervise,
+    FallbackKill,
+}
+
 struct BuildSession {
     state: Mutex<SessionState>,
     pending_lines: Mutex<Vec<String>>,
     cancel_requested: AtomicBool,
-    cancellation_started: AtomicBool,
-    fallback_kill: mpsc::UnboundedSender<()>,
+    kill_in_progress: AtomicBool,
+    cancellation_commands: mpsc::UnboundedSender<CancellationCommand>,
     pid: Option<u32>,
     started: Instant,
 }
@@ -250,6 +257,16 @@ impl SessionState {
     }
 }
 
+fn transfer_cancellation_at_publication(
+    preparing: &PreparingBuild,
+    session: &BuildSession,
+) -> bool {
+    let cancelled = session.cancel_requested.load(Ordering::SeqCst)
+        || preparing.cancel_requested.load(Ordering::SeqCst);
+    session.cancel_requested.store(cancelled, Ordering::SeqCst);
+    cancelled
+}
+
 impl BuildRunner {
     pub fn new(
         catalog: Arc<dyn BuildCatalog>,
@@ -275,18 +292,22 @@ impl BuildRunner {
                 let PreparedBuild {
                     session,
                     process,
-                    fallback_receiver,
+                    cancellation_receiver,
                 } = prepared;
-                self.inner.registry.lock().unwrap().insert(
-                    project_id.to_owned(),
-                    RegistryEntry::Session(session.clone()),
-                );
+                let cancelled_before_spawn = {
+                    let mut registry = self.inner.registry.lock().unwrap();
+                    let cancelled = transfer_cancellation_at_publication(&preparing, &session);
+                    registry.insert(
+                        project_id.to_owned(),
+                        RegistryEntry::Session(session.clone()),
+                    );
+                    cancelled
+                };
                 if let Some(process) = process {
-                    let cancelled_before_spawn = session.cancel_requested.load(Ordering::SeqCst);
                     let inner = self.inner.clone();
                     let running_session = session.clone();
                     tokio::spawn(async move {
-                        drive_build(inner, running_session, process, fallback_receiver).await;
+                        drive_build(inner, running_session, process, cancellation_receiver).await;
                     });
                     if cancelled_before_spawn {
                         self.stop(project_id).await?;
@@ -421,7 +442,7 @@ impl BuildRunner {
             })?)
         };
         let pid = process.as_ref().and_then(|process| process.pid());
-        let (fallback_sender, fallback_receiver) = mpsc::unbounded_channel();
+        let (cancellation_sender, cancellation_receiver) = mpsc::unbounded_channel();
         let session = Arc::new(BuildSession {
             state: Mutex::new(SessionState {
                 project_id: project_id.to_owned(),
@@ -435,15 +456,15 @@ impl BuildRunner {
             }),
             pending_lines: Mutex::new(Vec::new()),
             cancel_requested: AtomicBool::new(preparing.cancel_requested.load(Ordering::SeqCst)),
-            cancellation_started: AtomicBool::new(false),
-            fallback_kill: fallback_sender,
+            kill_in_progress: AtomicBool::new(false),
+            cancellation_commands: cancellation_sender,
             pid,
             started: Instant::now(),
         });
         Ok(PreparedBuild {
             session,
             process,
-            fallback_receiver,
+            cancellation_receiver,
         })
     }
 
@@ -465,16 +486,21 @@ impl BuildRunner {
         if session.state.lock().unwrap().status != BuildStatus::Running {
             return Ok(());
         }
-        session.cancel_requested.store(true, Ordering::SeqCst);
-        if session.cancellation_started.swap(true, Ordering::SeqCst) {
+        let first_cancellation = !session.cancel_requested.swap(true, Ordering::SeqCst);
+        if first_cancellation {
+            push_line(
+                &self.inner,
+                &session,
+                "[javamgr] 正在取消构建（终止 mvn 进程树）…".to_owned(),
+            );
+        }
+        if session.kill_in_progress.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
 
-        push_line(
-            &self.inner,
-            &session,
-            "[javamgr] 正在取消构建（终止 mvn 进程树）…".to_owned(),
-        );
+        let _ = session
+            .cancellation_commands
+            .send(CancellationCommand::Supervise);
         if let Some(pid) = session.pid {
             if self
                 .inner
@@ -483,11 +509,16 @@ impl BuildRunner {
                 .await
                 .is_err()
             {
-                let _ = session.fallback_kill.send(());
+                let _ = session
+                    .cancellation_commands
+                    .send(CancellationCommand::FallbackKill);
             }
         } else {
-            let _ = session.fallback_kill.send(());
+            let _ = session
+                .cancellation_commands
+                .send(CancellationCommand::FallbackKill);
         }
+        session.kill_in_progress.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -503,13 +534,7 @@ impl BuildRunner {
 struct PreparedBuild {
     session: Arc<BuildSession>,
     process: Option<Box<dyn BuildProcess>>,
-    fallback_receiver: mpsc::UnboundedReceiver<()>,
-}
-
-struct DrainControl<'a> {
-    process: &'a mut Box<dyn BuildProcess>,
-    fallback_receiver: &'a mut mpsc::UnboundedReceiver<()>,
-    deadline: tokio::time::Instant,
+    cancellation_receiver: mpsc::UnboundedReceiver<CancellationCommand>,
 }
 
 /// Explicit buildDir wins; otherwise target/foo.jar means the Maven root above target.
@@ -550,7 +575,7 @@ pub fn build_command_line(project: &Project, maven: &Maven, maven_script: &Path)
         .unwrap_or(DEFAULT_BUILD_COMMAND)
         .split_whitespace()
         .filter(|goal| !goal.is_empty());
-    let mut parts = vec![format!("\"{}\"", maven_script.display()), "-B".to_owned()];
+    let mut parts = vec![quote_maven_script(maven_script), "-B".to_owned()];
     if let Some(settings) = &maven.settings_path {
         parts.push("-s".to_owned());
         parts.push(quote_argument(settings));
@@ -562,10 +587,38 @@ pub fn build_command_line(project: &Project, maven: &Maven, maven_script: &Path)
     parts.join(" ")
 }
 
+fn quote_maven_script(maven_script: &Path) -> String {
+    quote_argument_inner(&maven_script.to_string_lossy(), true)
+}
+
 fn quote_argument(argument: &str) -> String {
-    if argument.chars().any(|character| {
-        character.is_whitespace() || matches!(character, '&' | '|' | '<' | '>' | '^')
-    }) {
+    quote_argument_inner(argument, false)
+}
+
+fn quote_argument_inner(argument: &str, force_quotes: bool) -> String {
+    let quote_literals = force_quotes
+        || argument.chars().any(|character| {
+            character.is_whitespace() || matches!(character, '&' | '|' | '<' | '>' | '^')
+        });
+    if argument.contains('%') {
+        if quote_literals {
+            // Caret only escapes % outside quotes. Quoted fragments are concatenated without
+            // separators so cmd still passes one argument and never sees an expandable %VAR%.
+            argument
+                .split('%')
+                .map(|segment| {
+                    if segment.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\"{segment}\"")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("^%")
+        } else {
+            argument.replace('%', "^%")
+        }
+    } else if quote_literals {
         format!("\"{argument}\"")
     } else {
         argument.to_owned()
@@ -626,7 +679,7 @@ async fn drive_build(
     inner: Arc<RunnerInner>,
     session: Arc<BuildSession>,
     mut process: Box<dyn BuildProcess>,
-    mut fallback_receiver: mpsc::UnboundedReceiver<()>,
+    mut cancellation_receiver: mpsc::UnboundedReceiver<CancellationCommand>,
 ) {
     let mut stdout = process
         .take_stdout()
@@ -643,6 +696,8 @@ async fn drive_build(
     let mut flush_timer = tokio::time::interval(OUTPUT_FLUSH_INTERVAL);
     flush_timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     flush_timer.tick().await;
+    let mut cancel_deadline = None;
+    let mut cancel_timed_out = false;
 
     let exit = loop {
         tokio::select! {
@@ -653,12 +708,34 @@ async fn drive_build(
             result = stderr.read(&mut stderr_buffer), if stderr_open => {
                 handle_read(&inner, &session, result, &stderr_buffer, &mut stderr_open, &mut stderr_pending, "stderr");
             }
-            Some(()) = fallback_receiver.recv() => {
-                let _ = process.start_kill();
+            Some(command) = cancellation_receiver.recv() => {
+                match command {
+                    CancellationCommand::Supervise => {
+                        cancel_deadline.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + CANCEL_WAIT_TIMEOUT
+                        });
+                    }
+                    CancellationCommand::FallbackKill => {
+                        record_fallback_kill(&inner, &session, &mut process);
+                    }
+                }
+            }
+            _ = wait_for_cancellation(cancel_deadline) => {
+                cancel_timed_out = true;
+                push_line(
+                    &inner,
+                    &session,
+                    "[javamgr] 取消构建等待超时，放弃等待进程退出".to_owned(),
+                );
+                break Ok(None);
             }
             _ = flush_timer.tick() => flush_pending(&inner, &session),
         }
     };
+    if cancel_timed_out {
+        stdout_open = false;
+        stderr_open = false;
+    }
 
     if let Err(error) = &exit {
         push_line(
@@ -667,31 +744,33 @@ async fn drive_build(
             format!("[javamgr] 构建进程等待失败：{error}"),
         );
     }
-    let mut drain_control = DrainControl {
-        process: &mut process,
-        fallback_receiver: &mut fallback_receiver,
-        deadline: tokio::time::Instant::now() + OUTPUT_DRAIN_TIMEOUT,
-    };
-    let stdout_drained = !stdout_open
-        || drain_output(
-            &inner,
-            &session,
-            &mut stdout,
-            &mut stdout_pending,
-            "stdout",
-            &mut drain_control,
-        )
-        .await;
-    if stdout_drained && stderr_open {
-        drain_output(
-            &inner,
-            &session,
-            &mut stderr,
-            &mut stderr_pending,
-            "stderr",
-            &mut drain_control,
-        )
-        .await;
+    let drain_deadline = tokio::time::Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+    while stdout_open || stderr_open {
+        tokio::select! {
+            result = stdout.read(&mut stdout_buffer), if stdout_open => {
+                handle_read(&inner, &session, result, &stdout_buffer, &mut stdout_open, &mut stdout_pending, "stdout");
+            }
+            result = stderr.read(&mut stderr_buffer), if stderr_open => {
+                handle_read(&inner, &session, result, &stderr_buffer, &mut stderr_open, &mut stderr_pending, "stderr");
+            }
+            Some(command) = cancellation_receiver.recv() => {
+                if matches!(command, CancellationCommand::FallbackKill) {
+                    record_fallback_kill(&inner, &session, &mut process);
+                }
+            }
+            _ = tokio::time::sleep_until(drain_deadline) => {
+                for (open, stream_name) in [(stdout_open, "stdout"), (stderr_open, "stderr")] {
+                    if open {
+                        push_line(
+                            &inner,
+                            &session,
+                            format!("[javamgr] 构建 {stream_name} 在进程退出后仍被占用，停止等待残留输出"),
+                        );
+                    }
+                }
+                break;
+            }
+        }
     }
     for pending_bytes in [&mut stdout_pending, &mut stderr_pending] {
         let remaining = pending_bytes.take_remaining();
@@ -705,6 +784,27 @@ async fn drive_build(
         Err(_) => -1,
     };
     finish_build(&inner, &session, exit_code);
+}
+
+async fn wait_for_cancellation(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn record_fallback_kill(
+    inner: &RunnerInner,
+    session: &Arc<BuildSession>,
+    process: &mut Box<dyn BuildProcess>,
+) {
+    if let Err(error) = process.start_kill() {
+        push_line(
+            inner,
+            session,
+            format!("[javamgr] 直接终止构建进程失败：{error}；可再次停止以重试"),
+        );
+    }
 }
 
 fn handle_read(
@@ -726,48 +826,6 @@ fn handle_read(
                 session,
                 format!("[javamgr] 读取构建 {stream_name} 失败：{error}"),
             );
-        }
-    }
-}
-
-async fn drain_output(
-    inner: &RunnerInner,
-    session: &Arc<BuildSession>,
-    reader: &mut Box<dyn AsyncRead + Unpin + Send>,
-    pending_bytes: &mut LineBuffer,
-    stream_name: &str,
-    control: &mut DrainControl<'_>,
-) -> bool {
-    let mut buffer = [0_u8; 8_192];
-    loop {
-        tokio::select! {
-            result = reader.read(&mut buffer) => {
-                match result {
-                    Ok(0) => return true,
-                    Ok(count) => absorb_bytes(inner, session, pending_bytes, &buffer[..count]),
-                    Err(error) => {
-                        push_line(
-                            inner,
-                            session,
-                            format!("[javamgr] 读取构建 {stream_name} 失败：{error}"),
-                        );
-                        return true;
-                    }
-                }
-            }
-            Some(()) = control.fallback_receiver.recv() => {
-                let _ = control.process.start_kill();
-            }
-            _ = tokio::time::sleep_until(control.deadline) => {
-                push_line(
-                    inner,
-                    session,
-                    format!(
-                        "[javamgr] 构建 {stream_name} 在进程退出后仍被占用，停止等待残留输出"
-                    ),
-                );
-                return false;
-            }
         }
     }
 }
@@ -956,4 +1014,40 @@ fn finish_build(inner: &RunnerInner, session: &Arc<BuildSession>, exit_code: i32
             duration_ms: Some(duration_ms),
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publication_transfers_cancellation_from_the_exact_preparing_window() {
+        let preparing = PreparingBuild {
+            cancel_requested: AtomicBool::new(true),
+        };
+        let (fallback_kill, _) = mpsc::unbounded_channel();
+        let session = BuildSession {
+            state: Mutex::new(SessionState {
+                project_id: "p1".to_owned(),
+                status: BuildStatus::Running,
+                command_line: "mvn -B clean package".to_owned(),
+                work_dir: r"D:\proj".to_owned(),
+                started_at: 0,
+                duration_ms: None,
+                exit_code: None,
+                lines: VecDeque::new(),
+            }),
+            pending_lines: Mutex::new(Vec::new()),
+            cancel_requested: AtomicBool::new(false),
+            kill_in_progress: AtomicBool::new(false),
+            cancellation_commands: fallback_kill,
+            pid: Some(4_321),
+            started: Instant::now(),
+        };
+
+        let cancelled = transfer_cancellation_at_publication(&preparing, &session);
+
+        assert!(cancelled);
+        assert!(session.cancel_requested.load(Ordering::SeqCst));
+    }
 }
