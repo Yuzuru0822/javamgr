@@ -136,12 +136,10 @@ impl DesktopUpdater {
 
     async fn check_and_download(self: Arc<Self>, app: AppHandle) {
         if let Err(error) = self.download_latest(&app).await {
-            self.set_status(
-                UpdaterStatus {
-                    error: Some(error),
-                    ..empty_updater_status(UpdaterState::Error)
-                },
-            );
+            self.set_status(UpdaterStatus {
+                error: Some(error),
+                ..empty_updater_status(UpdaterState::Error)
+            });
         }
     }
 
@@ -154,29 +152,23 @@ impl DesktopUpdater {
             .map_err(|error| error.to_string())?;
 
         let Some(update) = update else {
-            self.set_status(
-                UpdaterStatus {
-                    version: Some(app.package_info().version.to_string()),
-                    ..empty_updater_status(UpdaterState::NotAvailable)
-                },
-            );
+            self.set_status(UpdaterStatus {
+                version: Some(app.package_info().version.to_string()),
+                ..empty_updater_status(UpdaterState::NotAvailable)
+            });
             return Ok(());
         };
 
         let version = update.version.clone();
-        self.set_status(
-            UpdaterStatus {
-                version: Some(version.clone()),
-                ..empty_updater_status(UpdaterState::Available)
-            },
-        );
-        self.set_status(
-            UpdaterStatus {
-                version: Some(version.clone()),
-                transferred: Some(0),
-                ..empty_updater_status(UpdaterState::Downloading)
-            },
-        );
+        self.set_status(UpdaterStatus {
+            version: Some(version.clone()),
+            ..empty_updater_status(UpdaterState::Available)
+        });
+        self.set_status(UpdaterStatus {
+            version: Some(version.clone()),
+            transferred: Some(0),
+            ..empty_updater_status(UpdaterState::Downloading)
+        });
 
         let progress_self = self.clone();
         let progress_version = version.clone();
@@ -187,19 +179,17 @@ impl DesktopUpdater {
                 move |chunk_length, total| {
                     transferred = transferred.saturating_add(chunk_length as u64);
                     let elapsed_seconds = started_at.elapsed().as_secs_f64();
-                    progress_self.set_status(
-                        UpdaterStatus {
-                            version: Some(progress_version.clone()),
-                            percent: total.filter(|total| *total > 0).map(|total| {
-                                (transferred as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-                            }),
-                            transferred: Some(transferred),
-                            total,
-                            bytes_per_second: (elapsed_seconds > 0.0)
-                                .then_some(transferred as f64 / elapsed_seconds),
-                            ..empty_updater_status(UpdaterState::Downloading)
-                        },
-                    );
+                    progress_self.set_status(UpdaterStatus {
+                        version: Some(progress_version.clone()),
+                        percent: total.filter(|total| *total > 0).map(|total| {
+                            (transferred as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                        }),
+                        transferred: Some(transferred),
+                        total,
+                        bytes_per_second: (elapsed_seconds > 0.0)
+                            .then_some(transferred as f64 / elapsed_seconds),
+                        ..empty_updater_status(UpdaterState::Downloading)
+                    });
                 },
                 || {},
             )
@@ -207,12 +197,10 @@ impl DesktopUpdater {
             .map_err(|error| error.to_string())?;
 
         *self.pending.lock().await = Some(PendingUpdate { update, bytes });
-        self.set_status(
-            UpdaterStatus {
-                version: Some(version),
-                ..empty_updater_status(UpdaterState::Downloaded)
-            },
-        );
+        self.set_status(UpdaterStatus {
+            version: Some(version),
+            ..empty_updater_status(UpdaterState::Downloaded)
+        });
         Ok(())
     }
 
@@ -434,7 +422,9 @@ pub fn run(runtime: Arc<Runtime>) {
             }
             let state = app.state::<Arc<AppState>>().inner().clone();
             match close_runtime.block_on(state.dispatch("settings:get", json!({}))) {
-                Ok(settings) if settings.get("closeToTray").and_then(Value::as_bool) == Some(true) => {
+                Ok(settings)
+                    if settings.get("closeToTray").and_then(Value::as_bool) == Some(true) =>
+                {
                     api.prevent_close();
                     if let Err(error) = window.hide() {
                         eprintln!("failed to hide main window: {error}");
