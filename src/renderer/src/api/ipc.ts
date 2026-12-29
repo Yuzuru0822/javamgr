@@ -35,34 +35,45 @@ import type {
 import type { IpcEventChannel, IpcRequestChannel } from '@shared/ipc-channels'
 
 /**
- * window.api 类型化封装（§2.2 api/ipc.ts）：全部请求/事件经此文件，
- * 组件与 store 不直接触碰 window.api；通道名与载荷类型均来自 src/shared 单一来源。
+ * 类型化 IPC 封装：全部请求/事件经此文件，通道名与载荷类型来自 src/shared 单一来源。
  *
- * 双传输（v0.5.0）：Electron 窗口走 preload 注入的 window.api（ipcRenderer 桥）；
- * 浏览器面板（WebHost 服务本构建产物）无 preload → 自动回退 HTTP+SSE——
- * POST /web/api/<channel> 透传主进程同一组 IPC handler（零第二实现），
- * GET /web/events 单 SSE 流按 channel 分发（与窗口推送同源同载荷）。
+ * 桌面传输：Tauri 2 动态导入 core.invoke / event.listen；invoke_channel 接收
+ * { channel, payload } 单对象参数，app.pickFile 使用独立原生 pick_file 命令。
+ * 旧 preload 的 window.api 仅保留为既有组件测试兼容分支。
+ * 浏览器面板：无桌面运行时则回退 HTTP+SSE——POST /web/api/<channel> 与
+ * GET /web/events 单 SSE 流，和桌面共用同一组 dispatcher 与事件载荷。
  *
- * 错误协议：主进程 ipc-registry 把结构化错误 JSON 塞进 Error.message；两种传输
- * 在此统一还原为带 .code 的 Error（VALIDATION_ERROR / NOT_FOUND / CONFLICT /
- * NOT_IMPLEMENTED / INTERNAL），store/组件可按 code 分支提示。
+ * 错误协议：桌面直接拒绝的结构化对象与旧 Error.message 包装均在此统一还原为
+ * 带 .code 的 Error，store/组件可按 code 分支提示。
  */
 
-// ---------- 传输层（Electron / 浏览器自动选择） ----------
+// ---------- 传输层（Tauri / 旧 preload 测试兼容 / 浏览器自动选择） ----------
 
-/** 调用时动态判定（preload 在 window 加载早期注入；测试 beforeEach 后注入同样生效） */
+/** 调用时动态判定，确保 Vitest 可在每个用例中独立注入桌面或浏览器环境。 */
 function bridge(): NonNullable<typeof window.api> | undefined {
   return typeof window !== 'undefined' ? window.api : undefined
 }
 
+function isTauri(): boolean {
+  return typeof window !== 'undefined' && window.__TAURI_INTERNALS__ !== undefined
+}
+
 async function invoke<T>(channel: IpcRequestChannel, ...args: unknown[]): Promise<T> {
   const b = bridge()
-  if (b) {
-    try {
-      return await b.invoke<T>(channel, ...args)
-    } catch (err) {
-      throw normalizeIpcError(err)
+  try {
+    if (b) return await b.invoke<T>(channel, ...args)
+    if (isTauri()) {
+      const { invoke: tauriInvoke } = await import('@tauri-apps/api/core')
+      if (channel === IPC_REQUESTS.APP_PICK_FILE) {
+        return await tauriInvoke<T>('pick_file', { options: args[0] ?? {} })
+      }
+      return await tauriInvoke<T>('invoke_channel', {
+        channel,
+        payload: args[0] ?? {}
+      })
     }
+  } catch (err) {
+    throw normalizeIpcError(err)
   }
   return httpInvoke<T>(channel, args[0])
 }
@@ -117,8 +128,52 @@ function webSubscribe<T>(channel: IpcEventChannel, listener: (payload: T) => voi
 const webEventListeners = new Map<IpcEventChannel, Set<(payload: unknown) => void>>()
 let webEventSource: EventSource | null = null
 
-/** 从 Electron 包装过的 rejection message 还原结构化错误；非协议错误原样抛出 */
+/** Tauri listen 是异步 API；对外仍保持旧的同步取消订阅签名，并覆盖“先取消、后注册完成”竞态。 */
+function tauriSubscribe<T>(channel: IpcEventChannel, listener: (payload: T) => void): () => void {
+  let cancelled = false
+  let unlisten: (() => void) | undefined
+
+  void import('@tauri-apps/api/event')
+    .then(({ listen }) =>
+      listen<T>(channel, (event) => {
+        if (!cancelled) listener(event.payload)
+      })
+    )
+    .then((dispose) => {
+      if (cancelled) dispose()
+      else unlisten = dispose
+    })
+    .catch((err: unknown) => {
+      console.error(`[ipc] 事件订阅失败：${channel}`, err)
+    })
+
+  return () => {
+    if (cancelled) return
+    cancelled = true
+    unlisten?.()
+  }
+}
+
+function subscribe<T>(channel: IpcEventChannel, listener: (payload: T) => void): () => void {
+  const b = bridge()
+  if (b) return b.on<T>(channel, listener)
+  return isTauri() ? tauriSubscribe(channel, listener) : webSubscribe(channel, listener)
+}
+
+/** 从桌面 rejection 还原结构化错误；非协议错误原样抛出。 */
 function normalizeIpcError(err: unknown): unknown {
+  if (typeof err === 'object' && err !== null) {
+    const candidate = err as { code?: unknown; message?: unknown; details?: unknown }
+    if (typeof candidate.code === 'string' && typeof candidate.message === 'string') {
+      const normalized = new Error(candidate.message)
+      Object.assign(normalized, {
+        code: candidate.code as IpcErrorCode,
+        details: candidate.details
+      })
+      return normalized
+    }
+  }
+
   const message = err instanceof Error ? err.message : String(err)
   const structured = decodeIpcErrorPayload(message)
   if (!structured) return err
@@ -245,46 +300,18 @@ export const ipc = {
 
 /** 事件订阅：均返回取消订阅函数（组件 onUnmounted 时调用） */
 export const ipcEvents = {
-  statusChanged: (listener: (payload: StatusChangedEvent) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<StatusChangedEvent>(IPC_EVENTS.PROC_STATUS_CHANGED, listener)
-      : webSubscribe(IPC_EVENTS.PROC_STATUS_CHANGED, listener)
-  },
-  logAppended: (listener: (payload: LogAppendedEvent) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<LogAppendedEvent>(IPC_EVENTS.LOG_APPENDED, listener)
-      : webSubscribe(IPC_EVENTS.LOG_APPENDED, listener)
-  },
-  scanProgress: (listener: (payload: ScanProgressEvent) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<ScanProgressEvent>(IPC_EVENTS.JDK_SCAN_PROGRESS, listener)
-      : webSubscribe(IPC_EVENTS.JDK_SCAN_PROGRESS, listener)
-  },
-  portChanged: (listener: (payload: PortChangedEvent) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<PortChangedEvent>(IPC_EVENTS.MCP_PORT_CHANGED, listener)
-      : webSubscribe(IPC_EVENTS.MCP_PORT_CHANGED, listener)
-  },
-  updaterStatus: (listener: (payload: UpdaterStatus) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<UpdaterStatus>(IPC_EVENTS.UPDATER_STATUS, listener)
-      : webSubscribe(IPC_EVENTS.UPDATER_STATUS, listener)
-  },
-  buildOutput: (listener: (payload: BuildOutputEvent) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<BuildOutputEvent>(IPC_EVENTS.BUILD_OUTPUT, listener)
-      : webSubscribe(IPC_EVENTS.BUILD_OUTPUT, listener)
-  },
-  buildStatusChanged: (listener: (payload: BuildStatusEvent) => void): (() => void) => {
-    const b = bridge()
-    return b
-      ? b.on<BuildStatusEvent>(IPC_EVENTS.BUILD_STATUS_CHANGED, listener)
-      : webSubscribe(IPC_EVENTS.BUILD_STATUS_CHANGED, listener)
-  }
+  statusChanged: (listener: (payload: StatusChangedEvent) => void): (() => void) =>
+    subscribe(IPC_EVENTS.PROC_STATUS_CHANGED, listener),
+  logAppended: (listener: (payload: LogAppendedEvent) => void): (() => void) =>
+    subscribe(IPC_EVENTS.LOG_APPENDED, listener),
+  scanProgress: (listener: (payload: ScanProgressEvent) => void): (() => void) =>
+    subscribe(IPC_EVENTS.JDK_SCAN_PROGRESS, listener),
+  portChanged: (listener: (payload: PortChangedEvent) => void): (() => void) =>
+    subscribe(IPC_EVENTS.MCP_PORT_CHANGED, listener),
+  updaterStatus: (listener: (payload: UpdaterStatus) => void): (() => void) =>
+    subscribe(IPC_EVENTS.UPDATER_STATUS, listener),
+  buildOutput: (listener: (payload: BuildOutputEvent) => void): (() => void) =>
+    subscribe(IPC_EVENTS.BUILD_OUTPUT, listener),
+  buildStatusChanged: (listener: (payload: BuildStatusEvent) => void): (() => void) =>
+    subscribe(IPC_EVENTS.BUILD_STATUS_CHANGED, listener)
 } as const

@@ -14,6 +14,7 @@ scripts/fixtures/build*/
 
 # Rust 构建产物与本地工具链缓存
 /src-tauri/target/
+/src-tauri/gen/
 /.cargo-home/
 /.npm-cache/
 /.tmp/
