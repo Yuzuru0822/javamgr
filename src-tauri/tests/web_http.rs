@@ -22,12 +22,18 @@ use tempfile::TempDir;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
-    sync::broadcast,
+    sync::{broadcast, Notify},
     time::timeout,
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Default)]
+struct DispatchGate {
+    entered: Notify,
+    release: Notify,
+}
 
 struct FakeBackend {
     events: EventBus,
@@ -35,6 +41,7 @@ struct FakeBackend {
     enabled: AtomicBool,
     port: AtomicU16,
     info: Mutex<WebInfo>,
+    dispatch_gate: Arc<DispatchGate>,
 }
 
 impl FakeBackend {
@@ -50,6 +57,7 @@ impl FakeBackend {
                 url: String::new(),
                 error: None,
             }),
+            dispatch_gate: Arc::new(DispatchGate::default()),
         }
     }
 
@@ -65,6 +73,10 @@ impl WebBackend for FakeBackend {
             .lock()
             .unwrap()
             .push((channel.to_owned(), payload));
+        if channel == "stuck:dispatch" {
+            self.dispatch_gate.entered.notify_one();
+            self.dispatch_gate.release.notified().await;
+        }
         match channel {
             "projects:list" => Ok(json!([{ "id": "p1", "name": "demo" }])),
             "projects:boom" => Err(AppError {
@@ -659,6 +671,98 @@ async fn sse_heartbeat_uses_the_fifteen_second_interval() {
     host.stop().await.unwrap();
 }
 
+// Graceful-stop regression tests use real TCP connections and a gated dispatcher.
+
+#[tokio::test]
+async fn stop_is_bounded_when_dispatcher_is_stuck() {
+    let (host, backend, _temp, port) = running_host().await;
+    let request = tokio::spawn(post(
+        port,
+        "/web/api/stuck:dispatch",
+        Some("application/json"),
+        b"{}",
+    ));
+    timeout(TEST_TIMEOUT, backend.dispatch_gate.entered.notified())
+        .await
+        .expect("dispatcher did not start");
+
+    let started = std::time::Instant::now();
+    timeout(Duration::from_secs(4), host.stop())
+        .await
+        .expect("stop waited indefinitely for a stuck dispatcher")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_800),
+        "stop did not preserve a graceful shutdown window"
+    );
+    let request_result = timeout(Duration::from_secs(1), request)
+        .await
+        .expect("stuck request connection did not close");
+    if let Ok(response) = request_result {
+        assert_eq!(response.status, 503);
+    }
+    assert!(!host.info().enabled);
+    assert_eq!(host.info().url, "http://127.0.0.1:0");
+}
+
+#[tokio::test]
+async fn start_waits_for_stop_and_cannot_be_overwritten_as_disabled() {
+    let (host, backend, _temp, port) = running_host().await;
+    let host = Arc::new(host);
+    let request = tokio::spawn(post(
+        port,
+        "/web/api/stuck:dispatch",
+        Some("application/json"),
+        b"{}",
+    ));
+    timeout(TEST_TIMEOUT, backend.dispatch_gate.entered.notified())
+        .await
+        .expect("dispatcher did not start");
+
+    let stop_task = tokio::spawn({
+        let host = host.clone();
+        async move { host.stop().await }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let start_task = tokio::spawn({
+        let host = host.clone();
+        async move { host.start().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if start_task.is_finished() {
+        let stop_finished = stop_task.is_finished();
+        let result = start_task.await.unwrap();
+        panic!(
+            "start completed while stop was still waiting: {result:?}, stop_finished={stop_finished}, info={:?}",
+            host.info()
+        );
+    }
+
+    backend.dispatch_gate.release.notify_one();
+    let response = timeout(TEST_TIMEOUT, request)
+        .await
+        .expect("released request did not finish")
+        .unwrap();
+    assert_eq!(response.status, 200);
+    timeout(TEST_TIMEOUT, stop_task)
+        .await
+        .expect("stop did not finish")
+        .unwrap()
+        .unwrap();
+    timeout(TEST_TIMEOUT, start_task)
+        .await
+        .expect("serialized start did not finish")
+        .unwrap()
+        .unwrap();
+
+    let info = host.info();
+    assert!(info.enabled, "new server state was overwritten as disabled");
+    assert!(info.error.is_none());
+    let active_port = info.port;
+    assert_eq!(get(active_port, "/").await.status, 200);
+    host.stop().await.unwrap();
+}
+
 struct RestoreEnv(Option<OsString>);
 
 impl Drop for RestoreEnv {
@@ -694,7 +798,7 @@ async fn disabled_web_backend_does_not_bind_a_port() {
     let info = host.info();
     assert!(!info.enabled);
     assert_eq!(info.port, 45_679);
-    assert_eq!(info.url, "");
+    assert_eq!(info.url, "http://127.0.0.1:45679");
     assert!(info.error.is_none());
     host.stop().await.unwrap();
 }
@@ -712,7 +816,7 @@ async fn occupied_port_is_reported_without_port_drift() {
     let info = host.info();
     assert!(!info.enabled);
     assert_eq!(info.port, port);
-    assert_eq!(info.url, "");
+    assert_eq!(info.url, format!("http://127.0.0.1:{port}"));
     assert!(info.error.is_some());
 
     drop(blocker);
@@ -720,4 +824,7 @@ async fn occupied_port_is_reported_without_port_drift() {
     assert_eq!(host.info().port, port);
     assert_eq!(host.info().url, format!("http://127.0.0.1:{port}"));
     host.stop().await.unwrap();
+    assert!(!host.info().enabled);
+    assert_eq!(host.info().port, port);
+    assert_eq!(host.info().url, format!("http://127.0.0.1:{port}"));
 }
