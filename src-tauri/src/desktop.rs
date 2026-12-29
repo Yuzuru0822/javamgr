@@ -14,7 +14,7 @@ use java_mgr::{
     app::AppState,
     contracts::{UpdaterState, UpdaterStatus},
     error::{AppError, AppResult, IpcErrorCode},
-    events::{MCP_PORT_CHANGED, UPDATER_STATUS},
+    events::{EventBus, MCP_PORT_CHANGED, UPDATER_STATUS},
     mcp::McpHost,
     web::WebHost,
 };
@@ -72,13 +72,15 @@ struct PendingUpdate {
 }
 
 struct DesktopUpdater {
+    events: EventBus,
     status: Mutex<UpdaterStatus>,
     pending: tokio::sync::Mutex<Option<PendingUpdate>>,
 }
 
 impl DesktopUpdater {
-    fn new() -> Self {
+    fn new(events: EventBus) -> Self {
         Self {
+            events,
             status: Mutex::new(empty_updater_status(UpdaterState::Idle)),
             pending: tokio::sync::Mutex::new(None),
         }
@@ -91,27 +93,39 @@ impl DesktopUpdater {
             .clone()
     }
 
-    fn set_status(&self, app: &AppHandle, status: UpdaterStatus) {
+    fn publish_status(&self, status: UpdaterStatus) {
+        // 同一 EventBus 同时服务桌面 forward_events 与 Web SSE，不在这里直接 app.emit 造成双发。
+        if let Err(error) = self.events.emit(UPDATER_STATUS, status) {
+            eprintln!("failed to publish updater status to shared event bus: {error}");
+        }
+    }
+
+    fn set_status(&self, status: UpdaterStatus) {
         *self
             .status
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = status.clone();
-        if let Err(error) = app.emit(UPDATER_STATUS, status) {
-            eprintln!("failed to broadcast updater status: {error}");
-        }
+        self.publish_status(status);
     }
 
     fn begin_check(self: &Arc<Self>, app: &AppHandle) -> UpdaterStatus {
-        let current = self.snapshot();
-        if matches!(
-            current.state,
-            UpdaterState::Checking | UpdaterState::Downloading
-        ) {
-            return current;
-        }
+        let checking = {
+            let mut current = self
+                .status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if matches!(
+                current.state,
+                UpdaterState::Checking | UpdaterState::Downloading
+            ) {
+                return current.clone();
+            }
 
-        let checking = empty_updater_status(UpdaterState::Checking);
-        self.set_status(app, checking.clone());
+            // 检查当前状态与迁移到 Checking 必须在同一临界区，避免并发检查重复下载。
+            *current = empty_updater_status(UpdaterState::Checking);
+            current.clone()
+        };
+        self.publish_status(checking.clone());
         let this = self.clone();
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -123,7 +137,6 @@ impl DesktopUpdater {
     async fn check_and_download(self: Arc<Self>, app: AppHandle) {
         if let Err(error) = self.download_latest(&app).await {
             self.set_status(
-                &app,
                 UpdaterStatus {
                     error: Some(error),
                     ..empty_updater_status(UpdaterState::Error)
@@ -142,7 +155,6 @@ impl DesktopUpdater {
 
         let Some(update) = update else {
             self.set_status(
-                app,
                 UpdaterStatus {
                     version: Some(app.package_info().version.to_string()),
                     ..empty_updater_status(UpdaterState::NotAvailable)
@@ -153,14 +165,12 @@ impl DesktopUpdater {
 
         let version = update.version.clone();
         self.set_status(
-            app,
             UpdaterStatus {
                 version: Some(version.clone()),
                 ..empty_updater_status(UpdaterState::Available)
             },
         );
         self.set_status(
-            app,
             UpdaterStatus {
                 version: Some(version.clone()),
                 transferred: Some(0),
@@ -169,7 +179,6 @@ impl DesktopUpdater {
         );
 
         let progress_self = self.clone();
-        let progress_app = app.clone();
         let progress_version = version.clone();
         let started_at = Instant::now();
         let mut transferred = 0_u64;
@@ -179,7 +188,6 @@ impl DesktopUpdater {
                     transferred = transferred.saturating_add(chunk_length as u64);
                     let elapsed_seconds = started_at.elapsed().as_secs_f64();
                     progress_self.set_status(
-                        &progress_app,
                         UpdaterStatus {
                             version: Some(progress_version.clone()),
                             percent: total.filter(|total| *total > 0).map(|total| {
@@ -200,7 +208,6 @@ impl DesktopUpdater {
 
         *self.pending.lock().await = Some(PendingUpdate { update, bytes });
         self.set_status(
-            app,
             UpdaterStatus {
                 version: Some(version),
                 ..empty_updater_status(UpdaterState::Downloaded)
@@ -209,21 +216,48 @@ impl DesktopUpdater {
         Ok(())
     }
 
-    async fn install_now(&self, shutdown: Arc<ShutdownCoordinator>) -> AppResult<()> {
+    async fn install_now(
+        &self,
+        app: AppHandle,
+        shutdown: Arc<ShutdownCoordinator>,
+    ) -> AppResult<()> {
         if self.pending.lock().await.is_none() {
             return Ok(());
         }
 
+        let version = self.snapshot().version;
         // Windows updater 会调用 cleanup_before_exit，可能绕过 RunEvent；先走同一幂等收尾。
         shutdown.shutdown().await;
-        let pending = self.pending.lock().await;
-        if let Some(pending) = pending.as_ref() {
-            pending
-                .update
-                .install(&pending.bytes)
-                .map_err(|error| internal_error(error.to_string()))?;
+        let installed = {
+            let pending = self.pending.lock().await;
+            if let Some(pending) = pending.as_ref() {
+                pending
+                    .update
+                    .install(&pending.bytes)
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(())
+            }
+        };
+
+        match installed {
+            Ok(()) => {
+                // install 在未自动结束进程的平台会返回；业务已收尾时绝不让 GUI 半退出驻留。
+                app.exit(0);
+                Ok(())
+            }
+            Err(error) => {
+                eprintln!("update installation failed after shutdown; continuing exit: {error}");
+                self.set_status(UpdaterStatus {
+                    version,
+                    error: Some(error.clone()),
+                    ..empty_updater_status(UpdaterState::Error)
+                });
+                // 收尾不可逆向重试；显式记录 Error 并继续退出，避免业务全关但 GUI 存活。
+                app.exit(1);
+                Err(internal_error(error))
+            }
         }
-        Ok(())
     }
 }
 
@@ -311,7 +345,7 @@ async fn invoke_channel(
         "updater:check" => to_json(updater.begin_check(&app)),
         "updater:getState" => to_json(updater.snapshot()),
         "updater:installNow" => {
-            updater.install_now(shutdown.inner().clone()).await?;
+            updater.install_now(app, shutdown.inner().clone()).await?;
             Ok(Value::Null)
         }
         _ => state.inner().dispatch(&channel, payload).await,
@@ -360,50 +394,46 @@ async fn pick_file(window: WebviewWindow, options: PickFileOptions) -> AppResult
 }
 
 pub fn run(runtime: Arc<Runtime>) {
-    let state = match runtime.block_on(AppState::init()) {
-        Ok(state) => state,
-        Err(error) => {
-            eprintln!("application state initialization failed: {error}");
-            std::process::exit(1);
-        }
-    };
-    let hosts = DesktopHosts::new(state.clone());
-    let updater = Arc::new(DesktopUpdater::new());
-    let shutdown = Arc::new(ShutdownCoordinator::new(state.clone(), hosts.clone()));
-
-    let setup_state = state.clone();
-    let setup_hosts = hosts.clone();
     let setup_runtime = runtime.clone();
-    let close_state = state.clone();
     let close_runtime = runtime.clone();
-    let close_guard = shutdown.clone();
 
     let app = tauri::Builder::default()
-        // 单实例插件必须最先注册；第二实例只恢复已有主窗口。
+        // 单实例插件必须最先注册；其屏障完成后才执行下面的业务 setup。
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_main_window(app);
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .manage(state)
-        .manage(hosts)
-        .manage(updater)
-        .manage(shutdown.clone())
         .invoke_handler(tauri::generate_handler![invoke_channel, pick_file])
         .setup(move |app| {
+            // AppState、MCP/Web 只能在单实例屏障后初始化，第二实例不得产生业务副作用。
+            let state = setup_runtime.block_on(AppState::init()).map_err(|error| {
+                eprintln!("application state initialization failed: {error}");
+                error
+            })?;
+            let hosts = DesktopHosts::new(state.clone());
+            let updater = Arc::new(DesktopUpdater::new(state.events().clone()));
+            let shutdown = Arc::new(ShutdownCoordinator::new(state.clone(), hosts.clone()));
+            app.manage(state.clone());
+            app.manage(hosts.clone());
+            app.manage(updater);
+            app.manage(shutdown);
+
             setup_tray(app.handle())?;
-            forward_events(app.handle().clone(), setup_state);
-            setup_runtime.block_on(setup_hosts.start());
+            forward_events(app.handle().clone(), state);
+            setup_runtime.block_on(hosts.start());
             Ok(())
         })
         .on_window_event(move |window, event| {
             let WindowEvent::CloseRequested { api, .. } = event else {
                 return;
             };
-            if close_guard.started() {
+            let app = window.app_handle();
+            if app.state::<Arc<ShutdownCoordinator>>().started() {
                 return;
             }
-            match close_runtime.block_on(close_state.dispatch("settings:get", json!({}))) {
+            let state = app.state::<Arc<AppState>>().inner().clone();
+            match close_runtime.block_on(state.dispatch("settings:get", json!({}))) {
                 Ok(settings) if settings.get("closeToTray").and_then(Value::as_bool) == Some(true) => {
                     api.prevent_close();
                     if let Err(error) = window.hide() {

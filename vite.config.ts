@@ -13,7 +13,8 @@ export default defineConfig({
     }
   },
   clearScreen: false,
-  envPrefix: ['VITE_', 'TAURI_'],
+  // TAURI_SIGNING_PRIVATE_KEY 等敏感变量不得进入 renderer；TAURI_ENV_* 仅为公开构建元数据。
+  envPrefix: ['VITE_', 'TAURI_ENV_'],
   server: {
     host: '127.0.0.1',
     port: 1420,
