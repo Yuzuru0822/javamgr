@@ -20,7 +20,9 @@ use crate::contracts::{
 };
 
 use super::registry::{PidRegistry, PolledDeath};
-use super::{ProcessExit, ProcessOps, ProcessPresence, SpawnRequest, SpawnedProcess, Spawner};
+use super::{
+    ProcessExit, ProcessOps, ProcessPipe, ProcessPresence, SpawnRequest, SpawnedProcess, Spawner,
+};
 
 #[async_trait]
 pub trait ProcessCatalog: Send + Sync {
@@ -32,11 +34,24 @@ pub trait ProcessCatalog: Send + Sync {
 
 pub type StatusBroadcaster = Arc<dyn Fn(StatusChangedEvent) + Send + Sync>;
 
+/// Process-to-log handoff. The hook can synchronously take each pipe and spawn its reader.
+/// Pipes left in the event are drained by ProcessManager after the callback returns or panics.
+pub struct RunStartedEvent {
+    pub project_id: String,
+    pub run_id: String,
+    pub log_source: LogSource,
+    pub stdout: Option<ProcessPipe>,
+    pub stderr: Option<ProcessPipe>,
+}
+
+pub type RunStartedHook = Arc<dyn Fn(&mut RunStartedEvent) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ProcessManagerOptions {
     pub batch_stagger: Duration,
     pub stop_timeout: Duration,
     pub broadcaster: Option<StatusBroadcaster>,
+    pub run_started_hook: Option<RunStartedHook>,
 }
 
 impl Default for ProcessManagerOptions {
@@ -45,6 +60,7 @@ impl Default for ProcessManagerOptions {
             batch_stagger: Duration::from_millis(500),
             stop_timeout: Duration::from_millis(8_000),
             broadcaster: None,
+            run_started_hook: None,
         }
     }
 }
@@ -208,13 +224,15 @@ impl ManagerInner {
             windows_hide: true,
         };
 
-        let child = match self.spawner.spawn(request).await {
+        let mut child = match self.spawner.spawn(request).await {
             Ok(child) => child,
             Err(error) => return failure(format!("启动失败（spawn 异常）：{error}")),
         };
         let Some(pid) = child.pid() else {
             return failure("启动失败：spawn 未返回 pid，请确认 java.exe 有效".to_owned());
         };
+        let stdout = child.take_stdout();
+        let stderr = child.take_stderr();
 
         let generation = self.next_generation();
         let run_id = make_run_id();
@@ -269,6 +287,26 @@ impl ManagerInner {
                 grace_inner.broadcast(&grace_project);
             }
         });
+
+        let mut run_started = RunStartedEvent {
+            project_id: project_id.to_owned(),
+            run_id: run_id.clone(),
+            log_source,
+            stdout,
+            stderr,
+        };
+        if let Some(hook) = &self.options.run_started_hook {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook(&mut run_started);
+            }));
+            if result.is_err() {
+                eprintln!(
+                    "[process-run-started] projectId={project_id} runId={run_id} hook panicked; draining remaining pipes"
+                );
+            }
+        }
+        drain_pipe(run_started.stdout.take());
+        drain_pipe(run_started.stderr.take());
 
         // Persistence failure is non-fatal: listeners are already attached and the detached
         // process remains observable for this manager's lifetime.
@@ -880,12 +918,22 @@ impl Default for RunSpawner {
 
 struct TokioSpawnedProcess {
     child: Child,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
 }
 
 #[async_trait]
 impl SpawnedProcess for TokioSpawnedProcess {
     fn pid(&self) -> Option<u32> {
         self.child.id()
+    }
+
+    fn take_stdout(&mut self) -> Option<ProcessPipe> {
+        self.stdout.take().map(|pipe| Box::new(pipe) as ProcessPipe)
+    }
+
+    fn take_stderr(&mut self) -> Option<ProcessPipe> {
+        self.stderr.take().map(|pipe| Box::new(pipe) as ProcessPipe)
     }
 
     async fn wait(mut self: Box<Self>) -> io::Result<ProcessExit> {
@@ -931,17 +979,21 @@ impl Spawner for RunSpawner {
         }
 
         let mut child = command.spawn()?;
-        if let Some(mut stdout) = child.stdout.take() {
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
-            });
-        }
-        if let Some(mut stderr) = child.stderr.take() {
-            tokio::spawn(async move {
-                let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
-            });
-        }
-        Ok(Box::new(TokioSpawnedProcess { child }))
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        Ok(Box::new(TokioSpawnedProcess {
+            child,
+            stdout,
+            stderr,
+        }))
+    }
+}
+
+fn drain_pipe(pipe: Option<ProcessPipe>) {
+    if let Some(mut pipe) = pipe {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+        });
     }
 }
 

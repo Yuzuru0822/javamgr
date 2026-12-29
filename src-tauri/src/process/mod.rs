@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncRead;
 
 pub mod manager;
 pub mod registry;
@@ -12,7 +13,7 @@ pub mod windows;
 
 pub use manager::{
     ExitOutcome, ProcessCatalog, ProcessManager, ProcessManagerOptions, RunSpawner,
-    StatusBroadcaster,
+    RunStartedEvent, RunStartedHook, StatusBroadcaster,
 };
 pub use registry::{DeathReason, PidRegistry, PolledDeath, ReidentifiedRun};
 pub use windows::{
@@ -63,9 +64,22 @@ pub struct ProcessExit {
     pub code: Option<i32>,
 }
 
+pub type ProcessPipe = Box<dyn AsyncRead + Unpin + Send>;
+
 #[async_trait]
 pub trait SpawnedProcess: Send + 'static {
     fn pid(&self) -> Option<u32>;
+
+    /// Take the stdout pipe once. Fakes without real pipes keep the default `None`.
+    fn take_stdout(&mut self) -> Option<ProcessPipe> {
+        None
+    }
+
+    /// Take the stderr pipe once. Fakes without real pipes keep the default `None`.
+    fn take_stderr(&mut self) -> Option<ProcessPipe> {
+        None
+    }
+
     async fn wait(self: Box<Self>) -> io::Result<ProcessExit>;
 }
 
