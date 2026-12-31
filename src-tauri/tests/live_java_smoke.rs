@@ -812,3 +812,25 @@ async fn real_java_mcp_web_smoke() {
         Err(_) => panic!("live smoke exceeded {TOTAL_TIMEOUT:?}; cleanup: {cleanup_errors:?}"),
     }
 }
+
+// Temporary diagnostic: factories supply only future types and are never invoked.
+#[test]
+fn diagnostic_live_smoke_future_sizes() {
+    fn future_bytes<A, F: Future>(_: impl FnOnce(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let app_dispatch = future_bytes(|state: &'static AppState| {
+        state.dispatch("logs:readHistory", json!({"projectId":"diagnostic"}))
+    });
+    let helper_dispatch = future_bytes(|state: &'static AppState| {
+        dispatch(state, "logs:readHistory", json!({"projectId":"diagnostic"}))
+    });
+    let history = future_bytes(|state: &'static AppState| history(state, "diagnostic", 1));
+    let logs = future_bytes(|(state, paths): (&'static AppState, &'static AppPaths)| {
+        verify_logs(state, paths, "diagnostic", 1, "diagnostic")
+    });
+    eprintln!(
+        "[live-smoke-size] AppState::dispatch={app_dispatch} dispatch={helper_dispatch} history={history} verify_logs={logs} bytes"
+    );
+}
