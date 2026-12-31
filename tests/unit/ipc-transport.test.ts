@@ -164,6 +164,24 @@ describe('renderer IPC：Tauri 事件传输', () => {
 })
 
 describe('renderer IPC：浏览器 HTTP+SSE 保持兼容', () => {
+  it.each([
+    { details: { saved: true, updated: { id: 'p1', name: '已保存项目' } } },
+    { details: [{ field: 'jarPath', message: '路径无效' }] },
+    { details: null }
+  ])('保留 HTTP 结构化错误详情：%j', async ({ details }) => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ ok: false, code: 'INTERNAL', message: '配置已保存，但日志路由切换失败', details }, 500)
+    )
+
+    const rejection = ipc.projects.stop('p1')
+    await expect(rejection).rejects.toMatchObject({
+      code: 'INTERNAL',
+      message: '配置已保存，但日志路由切换失败',
+      details
+    })
+    await expect(rejection).rejects.toBeInstanceOf(Error)
+  })
+
   it('无 Tauri/preload 时仍 POST 单对象 body，并还原 HTTP 结构化错误', async () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ ok: true, data: { ok: true, pid: 7 } }))
     await expect(ipc.projects.stop('p1')).resolves.toEqual({ ok: true, pid: 7 })
@@ -197,5 +215,26 @@ describe('renderer IPC：浏览器 HTTP+SSE 保持兼容', () => {
     off()
     source.emit('proc:statusChanged', payload)
     expect(listener).toHaveBeenCalledOnce()
+  })
+})
+
+describe('renderer IPC：旧 preload 传输保持兼容', () => {
+  it('仍优先使用 window.api，并保留 Error.message 中的 code/details', async () => {
+    const details = { saved: true, updated: { id: 'p1', name: '已保存项目' } }
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({ ok: true, pid: 7 })
+      .mockRejectedValueOnce(new Error(`invoke failed: ${JSON.stringify({
+        code: 'INTERNAL', message: '日志路由切换失败', details
+      })}`))
+    Object.assign(window, { api: { invoke } })
+    enterTauri()
+
+    await expect(ipc.projects.start('p1')).resolves.toEqual({ ok: true, pid: 7 })
+    expect(invoke).toHaveBeenNthCalledWith(1, 'projects:start', { id: 'p1' })
+    await expect(ipc.projects.stop('p1')).rejects.toMatchObject({
+      code: 'INTERNAL', message: '日志路由切换失败', details
+    })
+    expect(tauri.invoke).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 })

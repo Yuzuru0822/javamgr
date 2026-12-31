@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { BatchResult, OpResult, ProjectInput, ProjectWithRuntime } from '@shared/types'
+import type { BatchResult, OpResult, Project, ProjectInput, ProjectWithRuntime } from '@shared/types'
 import { ipc, ipcEvents } from '@renderer/api/ipc'
 
 /**
@@ -23,7 +23,21 @@ export const useProjectsStore = defineStore('projects', () => {
   }
 
   async function update(input: ProjectInput & { id: string }): Promise<void> {
-    await ipc.projects.update(input)
+    try {
+      await ipc.projects.update(input)
+    } catch (err) {
+      const details = (err as { details?: { saved?: boolean; updated?: Project } } | null)?.details
+      if (details?.saved === true && details.updated?.id === input.id) {
+        const index = projects.value.findIndex((project) => project.id === input.id)
+        const current = projects.value[index]
+        if (current) {
+          // 配置已落盘；完整替换配置以清除已删除的可选字段，运行态仍取现有镜像。
+          const { status, pid, startTime, uptimeMs, exitCode, note } = current
+          projects.value[index] = { ...details.updated, status, pid, startTime, uptimeMs, exitCode, note }
+        }
+      }
+      throw err
+    }
     await refresh()
   }
 

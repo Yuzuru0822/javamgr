@@ -432,10 +432,11 @@ async fn handle_api(
             } else {
                 StatusCode::BAD_REQUEST
             };
-            json_response(
-                status,
-                json!({ "ok": false, "code": error.code, "message": error.message }),
-            )
+            let mut payload = json!({ "ok": false, "code": error.code, "message": error.message });
+            if let Some(details) = error.details {
+                payload["details"] = details;
+            }
+            json_response(status, payload)
         }
     }
 }

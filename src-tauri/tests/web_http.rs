@@ -373,7 +373,8 @@ async fn api_maps_domain_and_internal_errors_to_ipc_shapes() {
         json!({
             "ok": false,
             "code": "VALIDATION_ERROR",
-            "message": "参数校验失败"
+            "message": "参数校验失败",
+            "details": { "field": "name" }
         })
     );
 

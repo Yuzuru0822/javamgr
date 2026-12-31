@@ -87,15 +87,13 @@ async function httpInvoke<T>(channel: IpcRequestChannel, body: unknown): Promise
   })
   const payload = (await res.json().catch(() => null)) as
     | { ok: true; data: T }
-    | { ok: false; code: string; message: string }
+    | { ok: false; code: string; message: string; details?: unknown }
     | null
   if (payload === null) {
     throw new Error(`通道 ${channel} 响应非 JSON（HTTP ${res.status}）`)
   }
   if (!payload.ok) {
-    const normalized = new Error(payload.message)
-    Object.assign(normalized, { code: payload.code })
-    throw normalized
+    throw normalizeIpcError(payload)
   }
   return payload.data
 }
