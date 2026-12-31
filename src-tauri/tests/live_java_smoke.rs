@@ -711,7 +711,14 @@ async fn smoke(
     );
     let status = mcp_tool(&client, mcp_port, "get_status", json!({"project":id})).await;
     assert_eq!(status["status"], "STOPPED");
-    assert!(status["pid"].is_null());
+    // STOPPED retains the last PID as history; exact handles and registry prove death.
+    assert_eq!(status["pid"], second_pid);
+    assert!(status.get("uptimeMs").is_none());
+    let runtime = dispatch(state, "projects:list", json!({})).await;
+    assert_eq!(runtime[0]["id"], id);
+    assert_eq!(runtime[0]["status"], status["status"]);
+    assert_eq!(runtime[0]["pid"], status["pid"]);
+    assert!(runtime[0].get("uptimeMs").is_none());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

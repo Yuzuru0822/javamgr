@@ -42,12 +42,14 @@ cargo test --manifest-path src-tauri/Cargo.toml --test live_java_smoke real_java
 | 工作目录 | fixture 输出真实 `System.getProperty("user.dir")`，规范化后必须等于 JAR 父目录；临时 JAR 路径同时含空格和中文 |
 | 持久化与检索 | 两个流的中文标记都必须出现在当前 run 的 UTF-8 磁盘日志、`logs:readHistory` 和 `logs:search` 结果中 |
 | 重启隔离 | restart 获得不同 PID 和 runId，旧主 JVM 已死；新 run 的日志、history 不含旧 PID，新 run 运行后旧 run 文件保持不变 |
-| 停止一致性 | 经 Web API stop 后主 JVM 已死，`runs.json` 清空，MCP 查询为 `STOPPED` 且无 PID；启用子 JVM 时同时断言 restart/stop 后子 JVM 已死 |
+| 停止一致性 | 经 Web API stop 后主 JVM 的精确句柄确认死亡，`runs.json` 清空；IPC 与 MCP 查询均为 `STOPPED`、保留刚停止的最后 PID 且省略 `uptimeMs`；启用子 JVM 时同时断言 restart/stop 后子 JVM 已死 |
 | MCP | HTTP initialize 协议/服务名/版本；tools/list 恰好包含当前契约的 16 个工具；真实 list_projects/get_status 读取上述 AppState |
 | Web 静态资源 | GET `/` 返回 HTML，与注入构建目录的 index 字节一致；至少一个生产 JS 引用存在，引用的 JS/CSS 都通过 HTTP 读取并与真实文件字节比较 |
 | Web API 与 SSE | API 读同一个项目并执行 stop；SSE 在启动前建立连接，解析完整 JSON frame，核验真实进程状态和双流中文事件 |
 
 测试只执行一个串行场景，依次运行两代主 JVM。启用树终止验证时，每代主 JVM最多派生一个子 JVM，不递归派生。
+
+`status` 决定项目的存活语义。既有契约允许 `STOPPED` 保留最后一次运行的 PID，仅作历史信息，并省略只在 `RUNNING` 时存在的 `uptimeMs`；历史 PID 本身不表示进程仍在运行。测试通过精确进程句柄已死亡和 registry 清空证明停止。
 
 ## 隔离、超时和清理
 
