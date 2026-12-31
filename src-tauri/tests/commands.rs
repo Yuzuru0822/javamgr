@@ -12,8 +12,8 @@ use std::{
 use async_trait::async_trait;
 use java_mgr::{
     app::{
-        AppState, EventLoopMonitor, EventLoopMonitorOptions, HostReloader, NativeHost, PickFileOptions,
-        UpdaterDispatch,
+        AppState, EventLoopMonitor, EventLoopMonitorOptions, HostReloader, NativeHost,
+        PickFileOptions, UpdaterDispatch,
     },
     commands::{CHANNELS, MCP_TOOLS},
     config::{AppPaths, SettingsPatch},
@@ -1256,6 +1256,8 @@ async fn updater_install_returns_null_before_delayed_install_finishes() {
         .await
         .expect("installer must run after the response")
         .unwrap();
+    fixture.state.shutdown().await.unwrap();
+}
 
 #[tokio::test]
 async fn maven_update_enforces_empty_local_repo_and_both_tri_state_fields() {
