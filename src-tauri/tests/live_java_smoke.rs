@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{process::Command, sync::broadcast, time::timeout};
 use windows_sys::Win32::{
-    Foundation::WAIT_OBJECT_0,
+    Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::Threading::{
         OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -96,6 +96,19 @@ impl TestProcesses {
             .expect("only test-owned PIDs may be inspected");
         // SAFETY: the retained handle remains valid for this nonblocking wait.
         unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    fn assert_alive(&self, pid: u32, label: &str) {
+        let handle = self
+            .0
+            .get(&pid)
+            .expect("only test-owned PIDs may be inspected");
+        // SAFETY: the retained handle identifies this exact fixture process.
+        let wait = unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) };
+        assert_eq!(
+            wait, WAIT_TIMEOUT,
+            "{label}: fixture PID {pid} must still be alive immediately before the operation"
+        );
     }
 
     fn terminate_survivors(&self) {
@@ -612,6 +625,10 @@ async fn smoke(
     assert_eq!(web_status[0]["pid"], first_pid);
 
     let mut events = state.events().subscribe();
+    processes.assert_alive(first_pid, "restart main JVM");
+    if let Some(child) = first_child {
+        processes.assert_alive(child, "restart child JVM");
+    }
     let restarted = dispatch(state, "projects:restart", json!({"id":id})).await;
     if let Some(pid) = restarted["pid"].as_u64() {
         processes.capture(pid as u32);
@@ -660,6 +677,14 @@ async fn smoke(
         "old pipe persisted in new run"
     );
 
+    let runtime = dispatch(state, "projects:list", json!({})).await;
+    assert_eq!(runtime[0]["id"], id);
+    assert_eq!(runtime[0]["status"], "RUNNING");
+    assert_eq!(runtime[0]["pid"], second_pid);
+    processes.assert_alive(second_pid, "stop main JVM");
+    if let Some(child) = second_child {
+        processes.assert_alive(child, "stop child JVM");
+    }
     let stopped = web_api(&client, web_port, "projects:stop", json!({"id":id})).await;
     assert_eq!(stopped["ok"], true, "real Java stop through Web: {stopped}");
     assert_dead(processes, second_pid, "stop JVM").await;
