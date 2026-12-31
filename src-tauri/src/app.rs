@@ -22,7 +22,7 @@ use crate::{
     error::{AppError, AppResult, IpcErrorCode},
     events::{EventBus, LOG_APPENDED, PROC_STATUS_CHANGED},
     log::{
-        decoder::DecodedLineFeeder,
+        decoder::StreamKind,
         manager::{LogConfigProvider, LogManager, LogManagerOptions, ProjectLogConfig},
         store::LogStoreLimits,
     },
@@ -186,17 +186,12 @@ impl ProcessLogBridge {
             return;
         }
 
-        let encoding_override = self
-            .store
-            .project_snapshot(&event.project_id)
-            .and_then(|project| project.encoding_override)
-            .unwrap_or(EncodingOverride::Auto);
         let mut pipes = Vec::new();
         if let Some(pipe) = event.stdout.take() {
-            pipes.push(("stdout", pipe));
+            pipes.push((StreamKind::Stdout, pipe));
         }
         if let Some(pipe) = event.stderr.take() {
-            pipes.push(("stderr", pipe));
+            pipes.push((StreamKind::Stderr, pipe));
         }
         self.runs
             .lock()
@@ -212,20 +207,12 @@ impl ProcessLogBridge {
             );
         drop(_operation);
 
-        for (stream_name, pipe) in pipes {
+        for (stream, pipe) in pipes {
             let bridge = Arc::clone(self);
             let project_id = event.project_id.clone();
             let run_id = event.run_id.clone();
             tokio::spawn(async move {
-                read_process_pipe(
-                    pipe,
-                    stream_name,
-                    &project_id,
-                    &run_id,
-                    encoding_override,
-                    &bridge,
-                )
-                .await;
+                read_process_pipe(pipe, stream, &project_id, &run_id, &bridge).await;
                 bridge.reader_finished(&project_id, &run_id);
             });
         }
@@ -367,14 +354,7 @@ impl ProcessLogBridge {
         }
     }
 
-    fn ingest_line(
-        &self,
-        project_id: &str,
-        run_id: &str,
-        stream_name: &str,
-        line: &str,
-        marked_running: &mut bool,
-    ) {
+    fn ingest_bytes(&self, project_id: &str, run_id: &str, stream: StreamKind, bytes: &[u8]) {
         let _operation = self
             .operation
             .lock()
@@ -387,12 +367,8 @@ impl ProcessLogBridge {
         {
             return;
         }
-        if !*marked_running && line.chars().any(|character| !character.is_whitespace()) {
-            process.mark_running_for_run(project_id, run_id);
-            *marked_running = true;
-        }
-        if let Err(error) = logs.ingest_decoded_lines(project_id, vec![line.to_owned()]) {
-            eprintln!("failed to ingest {stream_name} for {project_id}: {error}");
+        if let Err(error) = logs.ingest_process_output(project_id, stream, bytes) {
+            eprintln!("failed to ingest {stream:?} for {project_id}: {error}");
         }
     }
 
@@ -447,31 +423,25 @@ impl ProcessLogBridge {
 
 async fn read_process_pipe(
     mut pipe: ProcessPipe,
-    stream_name: &'static str,
+    stream: StreamKind,
     project_id: &str,
     run_id: &str,
-    encoding_override: EncodingOverride,
     bridge: &ProcessLogBridge,
 ) {
-    let mut feeder = DecodedLineFeeder::new(encoding_override);
+    let stream_name = match stream {
+        StreamKind::Stdout => "stdout",
+        StreamKind::Stderr => "stderr",
+    };
     let mut buffer = [0_u8; 8192];
-    let mut marked_running = false;
     loop {
         match tokio::io::AsyncReadExt::read(&mut pipe, &mut buffer).await {
             Ok(0) => break,
-            Ok(read) => {
-                for line in feeder.push(&buffer[..read]) {
-                    bridge.ingest_line(project_id, run_id, stream_name, &line, &mut marked_running);
-                }
-            }
+            Ok(read) => bridge.ingest_bytes(project_id, run_id, stream, &buffer[..read]),
             Err(error) => {
                 eprintln!("failed to read {stream_name} for {project_id}: {error}");
                 break;
             }
         }
-    }
-    for line in feeder.flush() {
-        bridge.ingest_line(project_id, run_id, stream_name, &line, &mut marked_running);
     }
 }
 

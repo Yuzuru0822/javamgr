@@ -1880,6 +1880,13 @@ async fn assert_pipe_text_round_trip(
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     fixture.state.shutdown().await.unwrap();
+    let lines = stdout_history(&fixture.state, project_id).await;
+    assert_eq!(
+        lines.len(),
+        2,
+        "unexpected long-line segment count: {lines:?}"
+    );
+    assert!(lines.iter().all(|line| !line.is_empty()));
     let mismatch = recovered
         .char_indices()
         .zip(text.char_indices())
@@ -1919,4 +1926,157 @@ async fn long_gbk_chinese_segments_preserve_every_character() {
 async fn segment_tail_cr_is_preserved_when_next_byte_is_not_lf() {
     let text = format!("{}\rX", "a".repeat(64 * 1024 - 1));
     assert_pipe_text_round_trip("p-cr-text", &text, text.as_bytes(), EncodingOverride::Utf8).await;
+}
+
+fn utf16le(text: &str, bom: bool) -> Vec<u8> {
+    let mut bytes = if bom { vec![0xff, 0xfe] } else { Vec::new() };
+    bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    bytes
+}
+
+#[tokio::test]
+async fn process_decoder_shares_utf16_lock_but_not_stream_pending_text() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("utf16.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-utf16", "UTF16", jar_path.to_string_lossy().as_ref());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-utf16"}))
+        .await
+        .unwrap();
+
+    spawner
+        .emit(0, true, &utf16le("INFO shared\n", true), false)
+        .await;
+    assert!(wait_for_history_line(&fixture.state, "p-utf16", "INFO shared").await);
+    spawner
+        .emit(0, false, &utf16le("ERR stream\n", false), false)
+        .await;
+    assert!(wait_for_history_line(&fixture.state, "p-utf16", "ERR stream").await);
+
+    spawner
+        .emit(0, true, &utf16le("INFO half", false), false)
+        .await;
+    spawner
+        .emit(0, false, &utf16le("ERR whole\n", false), true)
+        .await;
+    spawner.emit(0, true, b"", true).await;
+    spawner.finish(0);
+    assert!(wait_for_history_line(&fixture.state, "p-utf16", "INFO half").await);
+    assert!(wait_for_history_line(&fixture.state, "p-utf16", "ERR whole").await);
+    let history = stdout_history(&fixture.state, "p-utf16").await;
+    assert_eq!(history.len(), 4, "unexpected lines: {history:?}");
+    assert!(!history.iter().any(|line| line == "INFO halfERR whole"));
+    assert!(!history.iter().any(String::is_empty));
+    fixture.state.shutdown().await.unwrap();
+}
+
+async fn assert_auto_encoding_is_shared(
+    project_id: &str,
+    first_bytes: &[u8],
+    first_text: &str,
+    second_bytes: &[u8],
+    second_expected: &str,
+) {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("auto.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project(project_id, "Auto", jar_path.to_string_lossy().as_ref());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":project_id}))
+        .await
+        .unwrap();
+    spawner.emit(0, true, first_bytes, false).await;
+    assert!(wait_for_history_line(&fixture.state, project_id, first_text).await);
+    spawner.emit(0, false, second_bytes, true).await;
+    spawner.emit(0, true, b"", true).await;
+    spawner.finish(0);
+    let matched = wait_for_history_line(&fixture.state, project_id, second_expected).await;
+    let history = stdout_history(&fixture.state, project_id).await;
+    assert!(matched, "missing {second_expected:?} in {history:?}");
+    assert_eq!(history.len(), 2, "unexpected lines: {history:?}");
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auto_gbk_and_utf8_locks_are_shared_across_streams() {
+    let gbk_lock = encoding_rs::GBK.encode("中文首行\n").0.into_owned();
+    let utf8_stream = "服务\n".as_bytes();
+    let shared_gbk = encoding_rs::GBK.decode(utf8_stream).0.trim_end().to_owned();
+    assert_auto_encoding_is_shared(
+        "p-auto-gbk",
+        &gbk_lock,
+        "中文首行",
+        utf8_stream,
+        &shared_gbk,
+    )
+    .await;
+
+    let utf8_lock = "中文首行\n".as_bytes();
+    let gbk_stream = encoding_rs::GBK.encode("服务\n").0.into_owned();
+    let shared_utf8 = String::from_utf8_lossy(&gbk_stream).trim_end().to_owned();
+    assert_auto_encoding_is_shared(
+        "p-auto-utf8",
+        utf8_lock,
+        "中文首行",
+        &gbk_stream,
+        &shared_utf8,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn route_switch_flushes_shared_pending_and_resets_both_streams() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("routes.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let log_path = assets.path().join("route.log");
+    let seeded = project("p-routes", "Routes", jar_path.to_string_lossy().as_ref());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-routes"}))
+        .await
+        .unwrap();
+    spawner.emit(0, true, b"INFO old-half", false).await;
+
+    let mut to_file = project_payload("Routes", jar_path.to_string_lossy().as_ref());
+    to_file["id"] = json!("p-routes");
+    to_file["logFilePath"] = json!(log_path);
+    fixture
+        .state
+        .dispatch("projects:update", to_file)
+        .await
+        .unwrap();
+    assert!(
+        wait_for_history_line(&fixture.state, "p-routes", "INFO old-half").await,
+        "stdout pending was not flushed to old writer"
+    );
+
+    spawner.emit(0, true, b"-done\n", false).await;
+    spawner.emit(0, false, b"ERR file-pending", false).await;
+    let mut to_stdout = project_payload("Routes", jar_path.to_string_lossy().as_ref());
+    to_stdout["id"] = json!("p-routes");
+    fixture
+        .state
+        .dispatch("projects:update", to_stdout)
+        .await
+        .unwrap();
+    spawner.emit(0, true, b"INFO new-stdout\n", true).await;
+    spawner.emit(0, false, b"", true).await;
+    spawner.finish(0);
+    assert!(wait_for_history_line(&fixture.state, "p-routes", "INFO new-stdout").await);
+    let history = stdout_history(&fixture.state, "p-routes").await;
+    assert_eq!(history.len(), 2, "route pending leaked: {history:?}");
+    assert!(history.iter().any(|line| line == "INFO old-half"));
+    assert!(history.iter().any(|line| line == "INFO new-stdout"));
+    assert!(!history.iter().any(|line| line == "INFO old-half-done"));
+    fixture.state.shutdown().await.unwrap();
 }

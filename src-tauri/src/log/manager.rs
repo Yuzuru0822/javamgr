@@ -16,7 +16,7 @@ use crate::contracts::{
 };
 
 use super::{
-    decoder::DecodedLineFeeder,
+    decoder::{ProcessDecoder, StreamKind},
     search::{search_log_files, SearchFileParams},
     store::{LogStore, LogStoreLimits, RunLogWriter},
     tailer::{tail_file_lines, FileTailer, FileTailerOptions},
@@ -80,7 +80,7 @@ struct ProjectState {
     run_id: String,
     writer: Option<RunLogWriter>,
     tailer: Option<FileTailer>,
-    stdout_feeder: DecodedLineFeeder,
+    process_decoder: ProcessDecoder,
     batch: Vec<String>,
     batch_source: Option<LogSource>,
     batch_started: Option<Instant>,
@@ -241,7 +241,7 @@ impl LogManagerInner {
             let Some(state) = states.get_mut(project_id) else {
                 return;
             };
-            (state.stdout_feeder.flush(), state.route)
+            (state.process_decoder.flush(), state.route)
         };
         if route == LogSource::Stdout {
             self.ingest_lines(project_id, lines, LogSource::Stdout, false);
@@ -414,7 +414,7 @@ impl LogManager {
                     run_id: run_id.to_owned(),
                     writer,
                     tailer: None,
-                    stdout_feeder: DecodedLineFeeder::new(project.encoding_override),
+                    process_decoder: ProcessDecoder::new(project.encoding_override),
                     batch: Vec::new(),
                     batch_source: None,
                     batch_started: None,
@@ -427,14 +427,24 @@ impl LogManager {
         Ok(())
     }
 
-    /// Process-integration boundary: accepts arbitrary stdout/stderr byte chunks.
+    /// Backward-compatible stdout entry point.
     pub fn ingest_stdout(&self, project_id: &str, bytes: &[u8]) -> io::Result<()> {
+        self.ingest_process_output(project_id, StreamKind::Stdout, bytes)
+    }
+
+    /// Process output entry point with one shared detector and independent decoded stream buffers.
+    pub fn ingest_process_output(
+        &self,
+        project_id: &str,
+        stream: StreamKind,
+        bytes: &[u8],
+    ) -> io::Result<()> {
         let gate = self.inner.project_gate(project_id);
         let _operation = gate.lock().expect("project gate poisoned");
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "日志管理器已关闭，拒绝接收 stdout",
+                "日志管理器已关闭，拒绝接收进程输出",
             ));
         }
         let (lines, route) = {
@@ -442,32 +452,7 @@ impl LogManager {
             let Some(state) = states.get_mut(project_id) else {
                 return Ok(());
             };
-            (state.stdout_feeder.push(bytes), state.route)
-        };
-        if route == LogSource::Stdout {
-            self.inner
-                .ingest_lines(project_id, lines, LogSource::Stdout, false);
-        }
-        Ok(())
-    }
-
-    /// Process integration for independent per-stream decoders. Lines are already decoded and
-    /// segmented; no project-level decoder is shared between stdout and stderr.
-    pub fn ingest_decoded_lines(&self, project_id: &str, lines: Vec<String>) -> io::Result<()> {
-        let gate = self.inner.project_gate(project_id);
-        let _operation = gate.lock().expect("project gate poisoned");
-        if self.inner.stopping.load(Ordering::Acquire) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "日志管理器已关闭，拒绝接收解码日志行",
-            ));
-        }
-        let route = {
-            let states = self.inner.states.lock().expect("log states poisoned");
-            let Some(state) = states.get(project_id) else {
-                return Ok(());
-            };
-            state.route
+            (state.process_decoder.push(stream, bytes), state.route)
         };
         if route == LogSource::Stdout {
             self.inner
@@ -537,7 +522,7 @@ impl LogManager {
                 None
             };
             if current_route == LogSource::File && new_route == LogSource::Stdout {
-                state.stdout_feeder.reset();
+                state.process_decoder.reset();
             }
             state.route = new_route;
             if new_route == LogSource::Stdout && state.writer.is_none() {
