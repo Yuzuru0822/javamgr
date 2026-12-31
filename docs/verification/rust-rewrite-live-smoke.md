@@ -4,7 +4,7 @@
 
 新增入口为 `src-tauri/tests/live_java_smoke.rs` 中的 `real_java_mcp_web_smoke`。这是 Windows 专用、默认 `#[ignore]` 的真实进程测试。普通 `cargo test` 不会执行它；非 Windows 平台不会编译该测试入口。
 
-本次交付只编写测试，并做静态检查与 Java fixture 的 `javac` / `jar` 编译打包确认。**尚未执行 Rust 编译或联合冒烟，不能据此判定 Rust 重写已通过运行验收。** 需先集成真实进程 stdout/stderr 到 AppState 日志链的修复，再按下面命令运行并保存实际输出。
+当前合并版本已在 Windows / JDK 17.0.12 上显式完成联合冒烟，开启子 JVM，结果 1/1 通过。证据与边界见[集成验证记录](2026-12-31-rust-rewrite-integration.md)。普通 cargo test 仍默认忽略本用例，复验需显式启用。
 
 运行环境：
 

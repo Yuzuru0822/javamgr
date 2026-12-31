@@ -8,6 +8,10 @@
 
 **Tech Stack:** Rust 1.97, Tokio, Serde, Tauri 2, Axum, Reqwest, encoding_rs, uuid, chrono, Vue 3, TypeScript, Vite, Vitest.
 
+## 集成状态（2026-12-31）
+
+各 Rust 模块及后续修复已集成到 refactor；当前通过项目、真实运行证据和未验收边界以 [集成验证记录](../../verification/2026-12-31-rust-rewrite-integration.md) 为准。下方保留初始实施步骤和历史检查框，不作为实时进度面板。旧 Electron 参考文件和已有工作树继续保留。
+
 ## Global Constraints
 
 - Work only in `E:\KimiData\kimi\Workspaces\JavaMgr` on branch `refactor`.

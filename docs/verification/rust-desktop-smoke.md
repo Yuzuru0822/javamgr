@@ -1,6 +1,6 @@
 # Rust/Tauri 可执行文件桌面与 stdio 冒烟
 
-本脚本验证显式指定的最终 `javamgr.exe`，使用 Node 标准库，不添加依赖，不执行构建。本次交付只进行脚本语法与差异检查，尚未运行最终 exe，本文不代表桌面、stdio 或安装包已验收。
+本脚本验证显式指定的最终 `javamgr.exe`，使用 Node 标准库，不添加依赖，不执行构建。当前已对 NSIS 打包后的 debug exe 完成 12 项检查，全部通过，见[集成验证记录](2026-12-31-rust-rewrite-integration.md)。该结果不替代原生界面、安装后路径或实际升级验收。
 
 ## 运行条件
 
@@ -65,11 +65,11 @@ node .\scripts\verify-rust-desktop.mjs `
 
 检查未覆盖原生文件对话框、托盘点击与菜单行为、真实 Java 启停/恢复、签名安装包安装和真实 updater 下载/安装。Web 静态资源检查证明实际文件可达，不证明 Vue 已在 WebView 内挂载、像素正确或原生 Tauri invoke 实际执行；这里的 IPC 是 Web 适配层的真实请求。设置重载检查证明客户端先收齐响应再验证新宿主，不证明应用内部调度器的严格先后次序。单实例预检查和端口预留不能消除其它程序并发启动造成的竞争。清理范围限定于本脚本跟踪的 exe，不承诺终止任意 WebView2 后代进程。
 
-本轮允许的静态检查：
+脚本语法复验：
 
 ```powershell
 node --check .\scripts\verify-rust-desktop.mjs
 git diff --check
 ```
 
-最终构建完成后由集成负责人运行本脚本，以产生真实运行证据。本轮不执行 Cargo、rustfmt 或任何现有 exe。
+复验时先完成目标代码构建，再运行本脚本生成新的真实运行证据；脚本本身不执行 Cargo 或应用构建。
