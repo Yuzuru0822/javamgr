@@ -71,6 +71,10 @@ impl RunDecoder {
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> String {
+        self.push_with_encoding(chunk, None)
+    }
+
+    fn push_with_encoding(&mut self, chunk: &[u8], encoding: Option<LockedEncoding>) -> String {
         if chunk.is_empty() {
             return String::new();
         }
@@ -90,22 +94,26 @@ impl RunDecoder {
             if self.bom_buf.starts_with(&[0xff, 0xfe]) {
                 let rest = self.bom_buf.split_off(2);
                 self.bom_buf.clear();
-                self.lock_now(LockedEncoding::Utf16Le);
+                self.lock_now(encoding.unwrap_or(LockedEncoding::Utf16Le));
                 return self.decode_locked(&rest, false);
             }
             if self.bom_buf.starts_with(&[0xef, 0xbb, 0xbf]) {
                 let rest = self.bom_buf.split_off(3);
                 self.bom_buf.clear();
-                self.lock_now(LockedEncoding::Utf8);
+                self.lock_now(encoding.unwrap_or(LockedEncoding::Utf8));
                 return self.decode_locked(&rest, false);
             }
             let data = std::mem::take(&mut self.bom_buf);
-            return self.detect(&data);
+            return self.decode_or_detect(&data, encoding);
         }
-        self.detect(chunk)
+        self.decode_or_detect(chunk, encoding)
     }
 
     pub fn flush(&mut self) -> String {
+        self.flush_with_encoding(None)
+    }
+
+    fn flush_with_encoding(&mut self, encoding: Option<LockedEncoding>) -> String {
         if self.flushed {
             return String::new();
         }
@@ -114,7 +122,9 @@ impl RunDecoder {
         if self.locked.is_none() && !self.bom_decided {
             self.bom_decided = true;
             let data = std::mem::take(&mut self.bom_buf);
-            output.push_str(&self.detect(&data));
+            output.push_str(&self.decode_or_detect(&data, encoding));
+        } else if self.locked.is_none() {
+            output.push_str(&self.decode_or_detect(&[], encoding));
         }
         if self.locked.is_none() && self.holding && !self.held.is_empty() {
             output.push_str(&self.force_decide());
@@ -127,6 +137,16 @@ impl RunDecoder {
 
     pub fn reset(&mut self) {
         *self = Self::new(self.encoding_override);
+    }
+
+    fn decode_or_detect(&mut self, chunk: &[u8], encoding: Option<LockedEncoding>) -> String {
+        let Some(encoding) = encoding else {
+            return self.detect(chunk);
+        };
+        let mut held = std::mem::take(&mut self.held);
+        held.extend_from_slice(chunk);
+        self.lock_now(encoding);
+        self.decode_locked(&held, false)
     }
 
     fn detect(&mut self, chunk: &[u8]) -> String {
@@ -270,42 +290,99 @@ fn valid_utf8_prefix(first: u8, second: Option<u8>) -> bool {
     }
 }
 
-/// Byte chunks to complete text lines, with CRLF and unterminated-tail handling.
-pub struct DecodedLineFeeder {
-    decoder: RunDecoder,
-    pending_text: String,
-    ended: bool,
+const MAX_DECODED_LINE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamKind {
+    Stdout,
+    Stderr,
 }
 
-impl Default for DecodedLineFeeder {
-    fn default() -> Self {
-        Self::new(EncodingOverride::Auto)
-    }
+/// One encoding decision per process run, with independent byte and line state per stream.
+pub struct ProcessDecoder {
+    encoding: Option<LockedEncoding>,
+    stdout_decoder: RunDecoder,
+    stderr_decoder: RunDecoder,
+    stdout: DecodedLineBuffer,
+    stderr: DecodedLineBuffer,
 }
 
-impl DecodedLineFeeder {
+impl ProcessDecoder {
     pub fn new(override_: EncodingOverride) -> Self {
+        let stdout_decoder = RunDecoder::new(override_);
         Self {
-            decoder: RunDecoder::new(override_),
-            pending_text: String::new(),
-            ended: false,
+            encoding: stdout_decoder.get_encoding(),
+            stdout_decoder,
+            stderr_decoder: RunDecoder::new(override_),
+            stdout: DecodedLineBuffer::default(),
+            stderr: DecodedLineBuffer::default(),
         }
     }
 
-    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        if self.ended || chunk.is_empty() {
+    pub fn push(&mut self, stream: StreamKind, chunk: &[u8]) -> Vec<String> {
+        if chunk.is_empty() || self.buffer_mut(stream).ended {
             return Vec::new();
         }
-        self.pending_text.push_str(&self.decoder.push(chunk));
-        self.emit_complete()
+        let decoder = match stream {
+            StreamKind::Stdout => &mut self.stdout_decoder,
+            StreamKind::Stderr => &mut self.stderr_decoder,
+        };
+        let decoded = decoder.push_with_encoding(chunk, self.encoding);
+        self.encoding = self.encoding.or(decoder.get_encoding());
+        self.buffer_mut(stream).push_decoded(&decoded)
     }
 
     pub fn flush(&mut self) -> Vec<String> {
+        let stdout = self.stdout_decoder.flush_with_encoding(self.encoding);
+        self.encoding = self.encoding.or(self.stdout_decoder.get_encoding());
+        let mut lines = self.stdout.push_decoded(&stdout);
+        lines.extend(self.stdout.flush());
+
+        let stderr = self.stderr_decoder.flush_with_encoding(self.encoding);
+        self.encoding = self.encoding.or(self.stderr_decoder.get_encoding());
+        lines.extend(self.stderr.push_decoded(&stderr));
+        lines.extend(self.stderr.flush());
+        lines
+    }
+
+    pub fn reset(&mut self) {
+        self.stdout_decoder.reset();
+        self.stderr_decoder.reset();
+        self.encoding = self.stdout_decoder.get_encoding();
+        self.stdout.reset();
+        self.stderr.reset();
+    }
+
+    fn buffer_mut(&mut self, stream: StreamKind) -> &mut DecodedLineBuffer {
+        match stream {
+            StreamKind::Stdout => &mut self.stdout,
+            StreamKind::Stderr => &mut self.stderr,
+        }
+    }
+}
+
+/// Decoded text pending for one stream. Size segments never alter source bytes or CRLF meaning.
+#[derive(Default)]
+pub struct DecodedLineBuffer {
+    pending_text: String,
+    ended: bool,
+    segmented_line: bool,
+}
+
+impl DecodedLineBuffer {
+    fn push_decoded(&mut self, decoded: &str) -> Vec<String> {
+        if self.ended || decoded.is_empty() {
+            return Vec::new();
+        }
+        self.pending_text.push_str(decoded);
+        self.emit_complete()
+    }
+
+    fn flush(&mut self) -> Vec<String> {
         if self.ended {
             return Vec::new();
         }
         self.ended = true;
-        self.pending_text.push_str(&self.decoder.flush());
         let mut lines = self.emit_complete();
         if self.pending_text.is_empty() {
             return lines;
@@ -318,22 +395,71 @@ impl DecodedLineFeeder {
         lines
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.pending_text.clear();
-        self.decoder.reset();
         self.ended = false;
+        self.segmented_line = false;
     }
 
     fn emit_complete(&mut self) -> Vec<String> {
-        let Some(last_newline) = self.pending_text.rfind('\n') else {
-            return Vec::new();
-        };
-        let after = self.pending_text.split_off(last_newline + 1);
-        let complete = std::mem::replace(&mut self.pending_text, after);
-        complete[..complete.len() - 1]
-            .split('\n')
-            .map(|line| strip_cr(line).to_owned())
-            .collect()
+        let mut lines = Vec::new();
+        loop {
+            if self.segmented_line && self.pending_text.starts_with('\n') {
+                self.pending_text.remove(0);
+                self.segmented_line = false;
+                continue;
+            }
+            let first_newline = self.pending_text.find('\n');
+            if first_newline.is_some_and(|index| index < MAX_DECODED_LINE_BYTES) {
+                let end = first_newline.unwrap() + 1;
+                let complete: String = self.pending_text.drain(..end).collect();
+                lines.push(strip_cr(&complete[..complete.len() - 1]).to_owned());
+                self.segmented_line = false;
+                continue;
+            }
+            if self.pending_text.len() < MAX_DECODED_LINE_BYTES {
+                break;
+            }
+            let mut end = MAX_DECODED_LINE_BYTES;
+            while !self.pending_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let segment: String = self.pending_text.drain(..end).collect();
+            lines.push(segment);
+            self.segmented_line = true;
+        }
+        lines
+    }
+}
+
+/// Single-stream compatibility wrapper used by file tailing and build output.
+pub struct DecodedLineFeeder {
+    process: ProcessDecoder,
+}
+
+impl Default for DecodedLineFeeder {
+    fn default() -> Self {
+        Self::new(EncodingOverride::Auto)
+    }
+}
+
+impl DecodedLineFeeder {
+    pub fn new(override_: EncodingOverride) -> Self {
+        Self {
+            process: ProcessDecoder::new(override_),
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.process.push(StreamKind::Stdout, chunk)
+    }
+
+    pub fn flush(&mut self) -> Vec<String> {
+        self.process.flush()
+    }
+
+    pub fn reset(&mut self) {
+        self.process.reset();
     }
 }
 

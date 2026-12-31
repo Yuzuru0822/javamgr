@@ -883,14 +883,19 @@ impl ProcessManager {
         } else {
             Vec::new()
         };
-        if let Err(error) = self.prepare_for_exit().await {
-            self.inner
-                .report_registry_error("save-before-exit", "*", &error);
-        }
+        let prepare_error = match self.prepare_for_exit().await {
+            Ok(()) => None,
+            Err(error) => {
+                self.inner
+                    .report_registry_error("save-before-exit", "*", &error);
+                Some(error.to_string())
+            }
+        };
         ExitOutcome {
             policy,
             attempted: attempted.len(),
             failed,
+            prepare_error,
         }
     }
 }
@@ -900,6 +905,8 @@ pub struct ExitOutcome {
     pub policy: ExitPolicy,
     pub attempted: usize,
     pub failed: Vec<String>,
+    /// Registry/polling preparation failure, retained for the application shutdown result.
+    pub prepare_error: Option<String>,
 }
 
 pub struct RunSpawner;

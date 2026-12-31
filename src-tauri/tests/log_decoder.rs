@@ -1,6 +1,6 @@
 use java_mgr::{
     contracts::EncodingOverride,
-    log::decoder::{DecodedLineFeeder, LockedEncoding, RunDecoder},
+    log::decoder::{DecodedLineFeeder, LockedEncoding, ProcessDecoder, RunDecoder, StreamKind},
 };
 
 const BANNER: &[u8] =
@@ -216,9 +216,273 @@ fn feeder_flush_splits_decoder_tail_into_complete_lines_before_residual() {
     assert!(newline.push(b"\n").is_empty());
     assert_eq!(newline.flush(), [""]);
     assert!(newline.flush().is_empty());
+    assert!(newline.push(b"ignored after flush\n").is_empty());
 
     let mut short_bom_probe = DecodedLineFeeder::default();
     assert!(short_bom_probe.push(b"A").is_empty());
     assert_eq!(short_bom_probe.flush(), ["A"]);
     assert!(short_bom_probe.flush().is_empty());
+}
+
+#[test]
+fn process_decoder_keeps_unlocked_non_ascii_tails_on_the_original_stream() {
+    let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+    assert!(decoder
+        .push(StreamKind::Stdout, "中文".as_bytes())
+        .is_empty());
+    assert_eq!(
+        decoder.push(StreamKind::Stderr, "错误\n".as_bytes()),
+        ["错误"]
+    );
+    assert_eq!(
+        decoder.push(StreamKind::Stdout, "完成\n".as_bytes()),
+        ["中文完成"]
+    );
+    assert!(decoder.flush().is_empty());
+}
+
+#[test]
+fn process_decoder_keeps_locked_multibyte_fragments_on_the_original_stream() {
+    for override_ in [EncodingOverride::Utf8, EncodingOverride::Gbk] {
+        let encode = |text: &str| match override_ {
+            EncodingOverride::Gbk => encoding_rs::GBK.encode(text).0.into_owned(),
+            _ => text.as_bytes().to_vec(),
+        };
+        let mut decoder = ProcessDecoder::new(override_);
+        let stdout = encode("服务\n");
+        assert!(decoder.push(StreamKind::Stdout, &stdout[..1]).is_empty());
+        assert_eq!(
+            decoder.push(StreamKind::Stderr, &encode("错误\n")),
+            ["错误"]
+        );
+        assert_eq!(decoder.push(StreamKind::Stdout, &stdout[1..]), ["服务"]);
+        assert!(decoder.flush().is_empty());
+    }
+
+    let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+    let lock = [vec![0xff, 0xfe], utf16le("lock\n")].concat();
+    assert_eq!(decoder.push(StreamKind::Stdout, &lock), ["lock"]);
+    let stdout = utf16le("服务\n");
+    assert!(decoder.push(StreamKind::Stdout, &stdout[..1]).is_empty());
+    assert_eq!(
+        decoder.push(StreamKind::Stderr, &utf16le("错误\n")),
+        ["错误"]
+    );
+    assert_eq!(decoder.push(StreamKind::Stdout, &stdout[1..]), ["服务"]);
+    assert!(decoder.flush().is_empty());
+}
+
+#[test]
+fn process_decoder_keeps_split_bom_bytes_on_the_original_stream() {
+    let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+    assert!(decoder.push(StreamKind::Stdout, &[0xef]).is_empty());
+    assert_eq!(decoder.push(StreamKind::Stderr, b"error\n"), ["error"]);
+    let rest = [&[0xbb, 0xbf][..], "中文\n".as_bytes()].concat();
+    assert_eq!(decoder.push(StreamKind::Stdout, &rest), ["中文"]);
+    assert!(decoder.flush().is_empty());
+}
+
+#[test]
+fn process_decoder_flushes_unlocked_stream_tails_once_and_reset_drops_them() {
+    let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+    assert!(decoder
+        .push(StreamKind::Stdout, "中文".as_bytes())
+        .is_empty());
+    assert!(decoder
+        .push(StreamKind::Stderr, "错误".as_bytes())
+        .is_empty());
+    assert_eq!(decoder.flush(), ["中文", "错误"]);
+    assert!(decoder.flush().is_empty());
+    assert!(decoder.push(StreamKind::Stdout, b"ignored\n").is_empty());
+    assert!(decoder.push(StreamKind::Stderr, b"ignored\n").is_empty());
+    decoder.reset();
+    assert_eq!(decoder.push(StreamKind::Stderr, b"fresh\n"), ["fresh"]);
+    assert!(decoder.flush().is_empty());
+}
+
+#[test]
+fn process_decoder_uses_first_decisive_lock_in_both_stream_orders() {
+    let gbk_lock = encoding_rs::GBK.encode("中文\n").0.into_owned();
+    let gbk_probe = encoding_rs::GBK.encode("服务\r\n").0.into_owned();
+    let utf8_probe = "服务\r\n".as_bytes().to_vec();
+    let cases = [
+        (
+            gbk_lock,
+            utf8_probe.clone(),
+            encoding_rs::GBK.decode(&utf8_probe).0.trim_end().to_owned(),
+        ),
+        (
+            "中文\n".as_bytes().to_vec(),
+            gbk_probe.clone(),
+            String::from_utf8_lossy(&gbk_probe).trim_end().to_owned(),
+        ),
+        (
+            [vec![0xff, 0xfe], utf16le("中文\n")].concat(),
+            utf16le("服务\r\n"),
+            "服务".to_owned(),
+        ),
+    ];
+    for (first, second) in [
+        (StreamKind::Stdout, StreamKind::Stderr),
+        (StreamKind::Stderr, StreamKind::Stdout),
+    ] {
+        for (lock, probe, expected) in &cases {
+            let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+            assert_eq!(decoder.push(second, b"ASCII first\n"), ["ASCII first"]);
+            assert_eq!(decoder.push(first, lock), ["中文"]);
+            assert_eq!(decoder.push(second, probe), [expected.as_str()]);
+            assert!(decoder.flush().is_empty());
+        }
+    }
+}
+
+#[test]
+fn process_decoder_adopts_shared_lock_without_losing_other_stream_pending_bytes() {
+    for (first, second) in [
+        (StreamKind::Stdout, StreamKind::Stderr),
+        (StreamKind::Stderr, StreamKind::Stdout),
+    ] {
+        for gbk in [false, true] {
+            let encode = |text: &str| {
+                if gbk {
+                    encoding_rs::GBK.encode(text).0.into_owned()
+                } else {
+                    text.as_bytes().to_vec()
+                }
+            };
+            let pending = encode("服务");
+            for cut in 1..=pending.len() {
+                let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+                assert!(decoder.push(first, &pending[..cut]).is_empty());
+                assert_eq!(decoder.push(second, &encode("中文\n")), ["中文"]);
+                let rest = [&pending[cut..], b"\r\n"].concat();
+                assert_eq!(decoder.push(first, &rest), ["服务"]);
+                assert!(decoder.flush().is_empty());
+            }
+        }
+
+        let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+        assert!(decoder.push(first, &[0xff]).is_empty());
+        let lock = [vec![0xff, 0xfe], utf16le("中文\n")].concat();
+        assert_eq!(decoder.push(second, &lock), ["中文"]);
+        let rest = [vec![0xfe], utf16le("服务\r\n")].concat();
+        assert_eq!(decoder.push(first, &rest), ["服务"]);
+        assert!(decoder.flush().is_empty());
+    }
+}
+
+#[test]
+fn process_decoder_keeps_every_locked_multibyte_split_independent() {
+    for encoding in [
+        LockedEncoding::Utf8,
+        LockedEncoding::Gbk,
+        LockedEncoding::Utf16Le,
+    ] {
+        let encode = |text: &str| match encoding {
+            LockedEncoding::Utf8 => text.as_bytes().to_vec(),
+            LockedEncoding::Gbk => encoding_rs::GBK.encode(text).0.into_owned(),
+            LockedEncoding::Utf16Le => utf16le(text),
+        };
+        let mut lock = encode("中文\n");
+        if encoding == LockedEncoding::Utf16Le {
+            lock.splice(..0, [0xff, 0xfe]);
+        }
+        let pending = encode("服务\r\n");
+        for (first, second) in [
+            (StreamKind::Stdout, StreamKind::Stderr),
+            (StreamKind::Stderr, StreamKind::Stdout),
+        ] {
+            for cut in 1..pending.len() {
+                let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+                assert_eq!(decoder.push(first, &lock), ["中文"]);
+                assert!(decoder.push(first, &pending[..cut]).is_empty());
+                assert_eq!(decoder.push(second, &encode("错误\r\n")), ["错误"]);
+                assert_eq!(decoder.push(first, &pending[cut..]), ["服务"]);
+                assert!(decoder.flush().is_empty());
+            }
+        }
+
+        let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+        assert_eq!(decoder.push(StreamKind::Stdout, &lock), ["中文"]);
+        assert!(decoder.push(StreamKind::Stdout, &pending[..1]).is_empty());
+        assert!(decoder.push(StreamKind::Stderr, &pending[..1]).is_empty());
+        assert_eq!(decoder.flush(), ["�", "�"]);
+        assert!(decoder.flush().is_empty());
+    }
+}
+
+#[test]
+fn process_decoder_flush_adopts_shared_lock_for_unterminated_other_stream() {
+    for (first, second) in [
+        (StreamKind::Stdout, StreamKind::Stderr),
+        (StreamKind::Stderr, StreamKind::Stdout),
+    ] {
+        for gbk in [false, true] {
+            let pending = if gbk {
+                encoding_rs::GBK.encode("服务").0.into_owned()
+            } else {
+                "服务".as_bytes().to_vec()
+            };
+            let lock = if gbk {
+                "中文\n".as_bytes().to_vec()
+            } else {
+                encoding_rs::GBK.encode("中文\n").0.into_owned()
+            };
+            let expected = if gbk {
+                String::from_utf8_lossy(&pending).into_owned()
+            } else {
+                encoding_rs::GBK.decode(&pending).0.into_owned()
+            };
+            let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+            assert!(decoder.push(first, &pending).is_empty());
+            assert_eq!(decoder.push(second, &lock), ["中文"]);
+            assert_eq!(decoder.flush(), [expected]);
+            assert!(decoder.flush().is_empty());
+        }
+    }
+}
+
+#[test]
+fn process_decoder_reset_clears_both_bom_probes_and_incremental_decoders() {
+    let mut decoder = ProcessDecoder::new(EncodingOverride::Auto);
+    assert!(decoder.push(StreamKind::Stdout, &[0xef]).is_empty());
+    assert!(decoder.push(StreamKind::Stderr, &[0xff]).is_empty());
+    decoder.reset();
+    assert_eq!(
+        decoder.push(StreamKind::Stdout, b"fresh out\n"),
+        ["fresh out"]
+    );
+    assert_eq!(
+        decoder.push(StreamKind::Stderr, b"fresh err\n"),
+        ["fresh err"]
+    );
+
+    for override_ in [
+        EncodingOverride::Auto,
+        EncodingOverride::Utf8,
+        EncodingOverride::Gbk,
+    ] {
+        let mut decoder = ProcessDecoder::new(override_);
+        let fragment = match override_ {
+            EncodingOverride::Auto => {
+                let lock = [vec![0xff, 0xfe], utf16le("中文\n")].concat();
+                assert_eq!(decoder.push(StreamKind::Stderr, &lock), ["中文"]);
+                utf16le("服务")
+            }
+            EncodingOverride::Utf8 => "服务".as_bytes().to_vec(),
+            EncodingOverride::Gbk => encoding_rs::GBK.encode("服务").0.into_owned(),
+        };
+        assert!(decoder.push(StreamKind::Stdout, &fragment[..1]).is_empty());
+        assert!(decoder.push(StreamKind::Stderr, &fragment[..1]).is_empty());
+        decoder.reset();
+        assert_eq!(
+            decoder.push(StreamKind::Stdout, b"fresh out\n"),
+            ["fresh out"]
+        );
+        assert_eq!(
+            decoder.push(StreamKind::Stderr, b"fresh err\n"),
+            ["fresh err"]
+        );
+        assert!(decoder.flush().is_empty());
+    }
 }
