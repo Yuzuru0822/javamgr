@@ -854,6 +854,58 @@ fn output(stdout: &str) -> CommandOutput {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn native_probe_detects_exited_process_with_retained_handle() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use java_mgr::process::{NativeProcessProbe, ProcessProbe};
+
+    for exit_code in [0, 259] {
+        let mut child = Command::new("cmd.exe")
+            .args(["/d", "/c", &format!("exit {exit_code}")])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(exit_code));
+        // Keep Child's native handle open while probing the terminated process object.
+        assert_eq!(
+            NativeProcessProbe.probe(child.id()),
+            ProcessPresence::Dead,
+            "cmd PID {} exited with {exit_code}, but its retained handle made it look alive",
+            child.id()
+        );
+        drop(child);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn native_probe_detects_running_child() {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    use java_mgr::process::{NativeProcessProbe, ProcessProbe};
+
+    let mut child = Command::new("cmd.exe")
+        .args(["/d", "/c", "ping.exe -n 3 -w 1000 127.0.0.1 >nul"])
+        .creation_flags(0x0800_0000)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let presence = NativeProcessProbe.probe(child.id());
+    // The command exits by itself; reap this exact child before asserting the probe result.
+    let status = child.wait().unwrap();
+    assert!(status.success());
+    assert_eq!(presence, ProcessPresence::Alive);
+}
+
 #[tokio::test]
 async fn windows_tree_kill_uses_cim_children_then_main_without_taskkill() {
     let runner = Arc::new(FakeRunner::new(vec![output(

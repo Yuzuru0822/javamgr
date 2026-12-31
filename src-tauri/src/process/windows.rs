@@ -504,18 +504,30 @@ fn parse_process_lines(stdout: &str) -> Vec<(u32, ProcessSnapshot)> {
 #[cfg(windows)]
 fn native_probe(pid: u32) -> ProcessPresence {
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER,
+        CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    };
 
     if pid == 0 {
         return ProcessPresence::Dead;
     }
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
         if !handle.is_null() {
+            let state = WaitForSingleObject(handle, 0);
             CloseHandle(handle);
-            return ProcessPresence::Alive;
+            return match state {
+                WAIT_OBJECT_0 => ProcessPresence::Dead,
+                WAIT_TIMEOUT => ProcessPresence::Alive,
+                _ => ProcessPresence::Unknown,
+            };
         }
         match GetLastError() {
             ERROR_ACCESS_DENIED => ProcessPresence::Alive,
