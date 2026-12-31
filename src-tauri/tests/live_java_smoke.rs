@@ -342,17 +342,19 @@ async fn event_bus_evidence(
                     lines.push(line.to_owned());
                 }
             }
-            let cwd = lines
+            let Some(cwd) = lines
                 .iter()
-                .find_map(|line| line.strip_prefix("SMOKE_CWD="));
+                .find_map(|line| line.strip_prefix("SMOKE_CWD="))
+            else {
+                continue;
+            };
             if running
-                && cwd.is_some()
                 && (!spawn_child || child.is_some())
                 && contains_stream(&lines, "SMOKE_STDOUT", pid, "中文标准输出")
                 && contains_stream(&lines, "SMOKE_STDERR", pid, "中文错误输出")
             {
                 assert_eq!(
-                    Path::new(cwd.unwrap()).canonicalize().unwrap(),
+                    Path::new(cwd).canonicalize().unwrap(),
                     jar.parent().unwrap().canonicalize().unwrap()
                 );
                 return child;
@@ -469,13 +471,11 @@ async fn smoke(
     paths: &AppPaths,
     jar: &Path,
     web_root: &Path,
-    mcp: &McpHost,
-    web: &WebHost,
-    ports: (TcpListener, TcpListener),
+    hosts: (&McpHost, &WebHost, (TcpListener, TcpListener)),
     processes: &mut TestProcesses,
     spawn_child: bool,
 ) {
-    let (mcp_reservation, web_reservation) = ports;
+    let (mcp, web, (mcp_reservation, web_reservation)) = hosts;
     let mcp_port = mcp_reservation.local_addr().unwrap().port();
     let web_port = web_reservation.local_addr().unwrap().port();
     drop(mcp_reservation);
@@ -752,9 +752,7 @@ async fn real_java_mcp_web_smoke() {
             &paths,
             &jar,
             &web_root,
-            &mcp,
-            &web,
-            ports,
+            (&mcp, &web, ports),
             &mut processes,
             spawn_child,
         ))
