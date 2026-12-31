@@ -537,10 +537,16 @@ pub fn run(runtime: Arc<Runtime>) {
                 return;
             };
             let app = window.app_handle();
-            if app.state::<Arc<ShutdownCoordinator>>().started() {
+            let Some(shutdown) = app.try_state::<Arc<ShutdownCoordinator>>() else {
+                return;
+            };
+            if shutdown.started() {
                 return;
             }
-            let state = app.state::<Arc<AppState>>().inner().clone();
+            let Some(state) = app.try_state::<Arc<AppState>>() else {
+                return;
+            };
+            let state = state.inner().clone();
             match close_runtime.block_on(state.dispatch("settings:get", json!({}))) {
                 Ok(settings)
                     if settings.get("closeToTray").and_then(Value::as_bool) == Some(true) =>
@@ -562,9 +568,11 @@ pub fn run(runtime: Arc<Runtime>) {
         .build(tauri::generate_context!())
         .unwrap_or_else(|error| panic!("failed to build Tauri application: {error}"));
 
-    let app_shutdown = app.state::<Arc<ShutdownCoordinator>>().inner().clone();
     app.run(move |app_handle, event| {
         let RunEvent::ExitRequested { api, .. } = event else {
+            return;
+        };
+        let Some(app_shutdown) = app_handle.try_state::<Arc<ShutdownCoordinator>>() else {
             return;
         };
         if app_shutdown.completed() {
@@ -576,7 +584,7 @@ pub fn run(runtime: Arc<Runtime>) {
         }
 
         let app_handle = app_handle.clone();
-        let shutdown = app_shutdown.clone();
+        let shutdown = app_shutdown.inner().clone();
         tauri::async_runtime::spawn(async move {
             shutdown.shutdown().await;
             app_handle.exit(0);
