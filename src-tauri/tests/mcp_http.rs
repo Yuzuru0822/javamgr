@@ -30,7 +30,7 @@ use java_mgr::{
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
 };
 
@@ -994,6 +994,176 @@ async fn streamable_post_requires_accept_and_json_content_type() {
         unsupported.json::<Value>().await.expect("415 JSON")["error"]["code"],
         -32000
     );
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn security_rejects_untrusted_host_before_tool_dispatch() {
+    let (host, backend, port, _temp) = running_host().await;
+    let other_port = port.wrapping_add(1);
+    let client = reqwest::Client::new();
+    for authority in [
+        format!("evil.example:{port}"),
+        format!("127.0.0.1.evil.example:{port}"),
+        format!("127.0.0.10:{port}"),
+        format!("localhost:{port}"),
+        format!("[::1]:{port}"),
+        format!("127.0.0.1:{other_port}"),
+        format!("127.0.0.1:0{port}"),
+        format!("evil.example@127.0.0.1:{port}"),
+        format!("127.0.0.1:{port}@evil.example"),
+        format!("127.0.0.1:{port}.evil.example"),
+        format!("127.0.0.1:{port}/mcp"),
+        format!("127.0.0.1:{port}?query"),
+        format!("127.0.0.1:{port}#fragment"),
+        format!("127.0.0.1:{port}, evil.example"),
+        "127.0.0.1".to_owned(),
+        "127.0.0.1:".to_owned(),
+        String::new(),
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("host", authority.as_str())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}))
+            .send()
+            .await
+            .expect("untrusted Host response");
+        assert_eq!(response.status(), 403, "Host: {authority:?}");
+        let error: Value = response.json().await.expect("Host rejection JSON");
+        assert_eq!(error["error"]["code"], -32000);
+        assert!(
+            backend.calls().is_empty(),
+            "Host reached backend: {authority:?}"
+        );
+    }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn security_rejects_untrusted_origin_before_tool_dispatch() {
+    let (host, backend, port, _temp) = running_host().await;
+    let other_port = port.wrapping_add(1);
+    let client = reqwest::Client::new();
+    for origin in [
+        "null".to_owned(),
+        "https://evil.example".to_owned(),
+        format!("http://127.0.0.1:{other_port}"),
+        format!("https://127.0.0.1:{port}"),
+        format!("http://localhost:{port}"),
+        format!("http://127.0.0.1.evil.example:{port}"),
+        format!("http://evil.example@127.0.0.1:{port}"),
+        format!("http://127.0.0.1:{port}@evil.example"),
+        format!("http://127.0.0.1:{port}/"),
+        format!("http://127.0.0.1:{port}?query"),
+        format!("http://127.0.0.1:{port}#fragment"),
+        format!("http://127.0.0.1:{port} http://evil.example"),
+        String::new(),
+    ] {
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("origin", origin.as_str())
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}))
+            .send()
+            .await
+            .expect("untrusted Origin response");
+        assert_eq!(response.status(), 403, "Origin: {origin:?}");
+        let error: Value = response.json().await.expect("Origin rejection JSON");
+        assert_eq!(error["error"]["code"], -32000);
+        assert!(
+            backend.calls().is_empty(),
+            "Origin reached backend: {origin:?}"
+        );
+    }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn security_allows_native_clients_and_same_origin_with_bound_port_snapshot() {
+    let (host, backend, port, _temp) = running_host().await;
+    // A settings save must not change an already-bound listener's authority before reload.
+    let configured_port = port.wrapping_add(1);
+    backend.set_port(configured_port);
+    let request = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_projects","arguments":{}}});
+    let native = post(port, request.clone()).await;
+    assert_eq!(native.status(), 200);
+    let client = reqwest::Client::new();
+    let same_origin = client
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("origin", format!("http://127.0.0.1:{port}"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&request)
+        .send()
+        .await
+        .expect("same Origin response");
+    assert_eq!(same_origin.status(), 200);
+    assert_eq!(backend.calls().len(), 2);
+
+    let configured_host = client
+        .post(format!("http://127.0.0.1:{port}/mcp"))
+        .header("host", format!("127.0.0.1:{configured_port}"))
+        .header("accept", "application/json, text/event-stream")
+        .json(&request)
+        .send()
+        .await
+        .expect("changed settings Host response");
+    assert_eq!(configured_host.status(), 403);
+    assert_eq!(backend.calls().len(), 2);
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn security_rejects_missing_and_duplicate_headers_in_http_middleware() {
+    let (host, backend, port, _temp) = running_host().await;
+    for headers in [
+        String::new(),
+        format!("Host: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n"),
+        format!("Host: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"),
+    ] {
+        let body = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}"#;
+        let request = format!("POST /mcp HTTP/1.1\r\n{headers}Connection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let response = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .expect("connect MCP");
+            stream.write_all(request.as_bytes()).await.expect("write request");
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.expect("read response");
+            response
+        })
+        .await
+        .expect("raw MCP request timeout");
+        assert!(response.starts_with("HTTP/1.1 403"), "unexpected HTTP response: {response}");
+        // A JSON-RPC security error proves middleware rejected this, rather than a parser-only 400.
+        assert!(response.contains("Forbidden:"), "middleware error missing: {response}");
+        assert!(backend.calls().is_empty(), "invalid headers reached backend");
+    }
+    host.stop().await.expect("stop host");
+}
+
+#[tokio::test]
+async fn security_rejects_host_before_extracting_request_body() {
+    let (host, backend, port, _temp) = running_host().await;
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+        .await
+        .expect("connect MCP");
+    stream
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 1024\r\n\r\n")
+        .await
+        .expect("write headers without body");
+    let mut response = BufReader::new(stream);
+    let mut status = String::new();
+    tokio::time::timeout(Duration::from_secs(1), response.read_line(&mut status))
+        .await
+        .expect("security must reject without waiting for the body")
+        .expect("read security status");
+    assert!(
+        status.starts_with("HTTP/1.1 403"),
+        "unexpected status: {status}"
+    );
+    assert!(backend.calls().is_empty());
+    drop(response);
     host.stop().await.expect("stop host");
 }
 
