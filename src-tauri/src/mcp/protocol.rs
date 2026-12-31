@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Request, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
     Json, Router,
@@ -29,14 +30,63 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
 #[derive(Clone)]
 struct ProtocolState {
     backend: Arc<dyn McpBackend>,
+    host: String,
+    origin: String,
 }
 
-pub fn router(backend: Arc<dyn McpBackend>) -> Router {
-    let state = ProtocolState { backend };
+pub fn router(backend: Arc<dyn McpBackend>, bound_port: u16) -> Router {
+    let host = format!("127.0.0.1:{bound_port}");
+    let state = ProtocolState {
+        backend,
+        origin: format!("http://{host}"),
+        host,
+    };
     Router::new()
         .route("/mcp", post(handle_post).fallback(method_not_allowed))
         .fallback(not_found)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_check,
+        ))
         .with_state(state)
+}
+
+async fn security_check(
+    State(state): State<ProtocolState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let headers = request.headers();
+    let hosts = headers.get_all(header::HOST);
+    let mut host_values = hosts.iter();
+    if host_values.next().and_then(|value| value.to_str().ok()) != Some(state.host.as_str())
+        || host_values.next().is_some()
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            error_body(
+                Value::Null,
+                -32000,
+                "Forbidden: Host must match the bound loopback endpoint",
+            ),
+        );
+    }
+
+    let origins = headers.get_all(header::ORIGIN);
+    let mut origin_values = origins.iter();
+    if let Some(origin) = origin_values.next() {
+        if origin.to_str().ok() != Some(state.origin.as_str()) || origin_values.next().is_some() {
+            return json_response(
+                StatusCode::FORBIDDEN,
+                error_body(
+                    Value::Null,
+                    -32000,
+                    "Forbidden: cross-origin request rejected",
+                ),
+            );
+        }
+    }
+    next.run(request).await
 }
 
 async fn handle_post(

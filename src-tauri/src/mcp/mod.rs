@@ -177,7 +177,11 @@ impl McpHost {
             .map_err(|error| internal_error(format!("写入 MCP 端口文件失败：{error}")))?;
 
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
-        let app = protocol::router(self.backend.clone());
+        let bound_port = listener
+            .local_addr()
+            .map_err(|error| internal_error(format!("读取 MCP 监听端口失败：{error}")))?
+            .port();
+        let app = protocol::router(self.backend.clone(), bound_port);
         let task = tokio::spawn(async move {
             if let Err(error) = axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
