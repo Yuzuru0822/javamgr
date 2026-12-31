@@ -157,13 +157,18 @@ fn injected_directory(name: &str) -> PathBuf {
 }
 
 fn reserve_high_port() -> TcpListener {
-    for _ in 0..32 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve loopback port");
-        if listener.local_addr().unwrap().port() >= 49_152 {
-            return listener;
+    const FIRST_PORT: u32 = 49_152;
+    const PORT_COUNT: u32 = u16::MAX as u32 - FIRST_PORT + 1;
+    let start = (uuid::Uuid::new_v4().as_u128() % u128::from(PORT_COUNT)) as u32;
+    for offset in 0..PORT_COUNT {
+        let port = (FIRST_PORT + (start + offset) % PORT_COUNT) as u16;
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(listener) => return listener,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("cannot reserve loopback port 127.0.0.1:{port}: {error}"),
         }
     }
-    panic!("no free loopback dynamic port >=49152; no occupied port will be reclaimed");
+    panic!("all loopback ports 49152..65535 were in use during reservation; no occupied port will be reclaimed");
 }
 
 async fn fixture_jar(root: &Path, jdk: &Path) -> PathBuf {
