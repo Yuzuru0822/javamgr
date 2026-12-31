@@ -148,8 +148,11 @@ fn stdout_threshold_broadcasts_once_marks_once_and_persists_utf8() {
     let marks = Arc::new(Mutex::new(Vec::new()));
     let mark_sink = Arc::clone(&marks);
     let mut options = options(temp.path(), config.clone(), Arc::clone(&chunks));
-    options.mark_running = Some(Arc::new(move |project| {
-        mark_sink.lock().unwrap().push(project.to_owned());
+    options.mark_running = Some(Arc::new(move |project, run_id| {
+        mark_sink
+            .lock()
+            .unwrap()
+            .push((project.to_owned(), run_id.to_owned()));
     }));
     let manager = LogManager::with_options(options);
     manager.start_run("p1", "run-batch").unwrap();
@@ -162,9 +165,15 @@ fn stdout_threshold_broadcasts_once_marks_once_and_persists_utf8() {
     assert_eq!(chunks.lock().unwrap().len(), 1);
     assert_eq!(chunks.lock().unwrap()[0].lines, lines);
     assert_eq!(chunks.lock().unwrap()[0].source, LogSource::Stdout);
-    assert_eq!(*marks.lock().unwrap(), ["p1"]);
+    assert_eq!(
+        *marks.lock().unwrap(),
+        [("p1".to_owned(), "run-batch".to_owned())]
+    );
     manager.ingest_stdout("p1", b"after-threshold\n").unwrap();
-    assert_eq!(*marks.lock().unwrap(), ["p1"]);
+    assert_eq!(
+        *marks.lock().unwrap(),
+        [("p1".to_owned(), "run-batch".to_owned())]
+    );
     manager.shutdown().unwrap();
     let persisted = history(&manager, "p1", LogSourceChoice::Stdout);
     assert!(persisted.iter().any(|line| line.ends_with("服务-100")));
@@ -199,6 +208,40 @@ fn timer_flushes_small_batches_and_shutdown_drains_unterminated_text() {
 }
 
 #[test]
+fn restart_residual_signals_the_original_run_id() {
+    let temp = TempDir::new("restart-signal");
+    let config = Arc::new(TestConfig::with_project("p1", None));
+    let chunks = Arc::new(Mutex::new(Vec::new()));
+    let marks = Arc::new(Mutex::new(Vec::new()));
+    let mark_sink = Arc::clone(&marks);
+    let mut options = options(temp.path(), config, chunks);
+    options.mark_running = Some(Arc::new(move |project, run_id| {
+        mark_sink
+            .lock()
+            .unwrap()
+            .push((project.to_owned(), run_id.to_owned()));
+    }));
+    let manager = LogManager::with_options(options);
+    manager.start_run("p1", "run-old").unwrap();
+    manager.ingest_stdout("p1", b"old-half").unwrap();
+    assert!(marks.lock().unwrap().is_empty());
+    manager.start_run("p1", "run-new").unwrap();
+    assert_eq!(
+        *marks.lock().unwrap(),
+        [("p1".to_owned(), "run-old".to_owned())]
+    );
+    manager.ingest_stdout("p1", b"new-line\n").unwrap();
+    assert_eq!(
+        *marks.lock().unwrap(),
+        [
+            ("p1".to_owned(), "run-old".to_owned()),
+            ("p1".to_owned(), "run-new".to_owned()),
+        ]
+    );
+    manager.shutdown().unwrap();
+}
+
+#[test]
 fn file_history_is_broadcast_without_liveness_signal_and_stdout_is_drained() {
     let temp = TempDir::new("file");
     let file = temp.join("app.log");
@@ -208,8 +251,11 @@ fn file_history_is_broadcast_without_liveness_signal_and_stdout_is_drained() {
     let marks = Arc::new(Mutex::new(Vec::new()));
     let mark_sink = Arc::clone(&marks);
     let mut options = options(temp.path(), config, Arc::clone(&chunks));
-    options.mark_running = Some(Arc::new(move |project| {
-        mark_sink.lock().unwrap().push(project.to_owned());
+    options.mark_running = Some(Arc::new(move |project, run_id| {
+        mark_sink
+            .lock()
+            .unwrap()
+            .push((project.to_owned(), run_id.to_owned()));
     }));
     let manager = LogManager::with_options(options);
     manager.start_run("p1", "run-file").unwrap();
@@ -224,7 +270,10 @@ fn file_history_is_broadcast_without_liveness_signal_and_stdout_is_drained() {
 
     fs::write(&file, "old-1\nold-2\nfresh-run-line\n").unwrap();
     wait_for(&chunks, "fresh-run-line");
-    assert_eq!(*marks.lock().unwrap(), ["p1"]);
+    assert_eq!(
+        *marks.lock().unwrap(),
+        [("p1".to_owned(), "run-file".to_owned())]
+    );
     assert!(chunks
         .lock()
         .unwrap()
