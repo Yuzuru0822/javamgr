@@ -223,9 +223,15 @@ async fn fixture_jar(root: &Path, jdk: &Path) -> PathBuf {
 }
 
 async fn dispatch(state: &AppState, channel: &str, payload: Value) -> Value {
-    within(channel, state.dispatch(channel, payload))
-        .await
-        .unwrap_or_else(|error| panic!("{channel} failed: {error:?}"))
+    let report_progress = channel != "logs:readHistory";
+    if report_progress {
+        eprintln!("[live-smoke] dispatch {channel}: begin");
+    }
+    let result = within(channel, Box::pin(state.dispatch(channel, payload))).await;
+    if report_progress {
+        eprintln!("[live-smoke] dispatch {channel}: end");
+    }
+    result.unwrap_or_else(|error| panic!("{channel} failed: {error:?}"))
 }
 
 async fn mcp_rpc(client: &reqwest::Client, port: u16, request: Value) -> Value {
@@ -436,7 +442,9 @@ async fn verify_logs(
     pid: u32,
     run_id: &str,
 ) -> Vec<String> {
+    eprintln!("[live-smoke] verify_logs pid={pid} run={run_id}: begin history");
     let lines = history(state, id, pid).await;
+    eprintln!("[live-smoke] verify_logs pid={pid} run={run_id}: disk and search");
     let disk = std::fs::read_to_string(paths.logs_dir.join(id).join(format!("{run_id}.log")))
         .expect("UTF-8 run log on disk");
     for (stream, chinese) in [
@@ -463,6 +471,7 @@ async fn verify_logs(
             .iter()
             .all(|line| line["text"].as_str().unwrap().contains(&keyword)));
     }
+    eprintln!("[live-smoke] verify_logs pid={pid} run={run_id}: end");
     lines
 }
 
@@ -802,4 +811,26 @@ async fn real_java_mcp_web_smoke() {
         }
         Err(_) => panic!("live smoke exceeded {TOTAL_TIMEOUT:?}; cleanup: {cleanup_errors:?}"),
     }
+}
+
+// Temporary diagnostic: factories supply only future types and are never invoked.
+#[test]
+fn diagnostic_live_smoke_future_sizes() {
+    fn future_bytes<A, F: Future>(_: impl FnOnce(A) -> F) -> usize {
+        std::mem::size_of::<F>()
+    }
+
+    let app_dispatch = future_bytes(|state: &'static AppState| {
+        state.dispatch("logs:readHistory", json!({"projectId":"diagnostic"}))
+    });
+    let helper_dispatch = future_bytes(|state: &'static AppState| {
+        dispatch(state, "logs:readHistory", json!({"projectId":"diagnostic"}))
+    });
+    let history = future_bytes(|state: &'static AppState| history(state, "diagnostic", 1));
+    let logs = future_bytes(|(state, paths): (&'static AppState, &'static AppPaths)| {
+        verify_logs(state, paths, "diagnostic", 1, "diagnostic")
+    });
+    eprintln!(
+        "[live-smoke-size] AppState::dispatch={app_dispatch} dispatch={helper_dispatch} history={history} verify_logs={logs} bytes"
+    );
 }
