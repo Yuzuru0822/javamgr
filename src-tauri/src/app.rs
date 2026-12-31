@@ -2,7 +2,10 @@ use std::{
     collections::{HashMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -167,6 +170,12 @@ struct ProcessLogBridge {
     logs: OnceLock<Arc<LogManager>>,
     operation: Mutex<()>,
     runs: Mutex<HashMap<String, RunLogEntry>>,
+    reader_stop: tokio::sync::watch::Sender<bool>,
+    reader_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    reader_count: AtomicUsize,
+    reader_changed: tokio::sync::Notify,
+    finish_error: Mutex<Option<String>>,
+    draining: AtomicBool,
 }
 
 impl ProcessLogBridge {
@@ -175,6 +184,13 @@ impl ProcessLogBridge {
             .operation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *self.reader_stop.borrow() {
+            // A start already in flight may publish after keep's local drain deadline.
+            // Close these pipe handles rather than spawning an untracked fallback reader.
+            drop(event.stdout.take());
+            drop(event.stderr.take());
+            return;
+        }
         let Some(logs) = self.logs.get() else {
             return;
         };
@@ -205,16 +221,24 @@ impl ProcessLogBridge {
                     fallback_scheduled: false,
                 },
             );
-        drop(_operation);
-
         for (stream, pipe) in pipes {
             let bridge = Arc::clone(self);
             let project_id = event.project_id.clone();
             let run_id = event.run_id.clone();
-            tokio::spawn(async move {
-                read_process_pipe(pipe, stream, &project_id, &run_id, &bridge).await;
+            let stopped = self.reader_stop.subscribe();
+            self.reader_count.fetch_add(1, Ordering::Release);
+            let reader = tokio::spawn(async move {
+                read_process_pipe(pipe, stream, &project_id, &run_id, &bridge, stopped).await;
                 bridge.reader_finished(&project_id, &run_id);
+                bridge.reader_count.fetch_sub(1, Ordering::Release);
+                bridge.reader_changed.notify_one();
             });
+            let mut readers = self
+                .reader_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            readers.retain(|reader| !reader.is_finished());
+            readers.push(reader);
         }
     }
 
@@ -236,6 +260,9 @@ impl ProcessLogBridge {
                     .operation
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if *self.reader_stop.borrow() {
+                    return;
+                }
                 if self.has_run(&event.project_id, &run_id) {
                     return;
                 }
@@ -337,6 +364,9 @@ impl ProcessLogBridge {
             }
             entry.terminal
         };
+        if self.draining.load(Ordering::Acquire) {
+            return;
+        }
         let Some(logs) = self.logs.get() else {
             return;
         };
@@ -388,6 +418,9 @@ impl ProcessLogBridge {
             .operation
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.draining.load(Ordering::Acquire) {
+            return;
+        }
         let terminal = {
             let mut runs = self
                 .runs
@@ -413,11 +446,79 @@ impl ProcessLogBridge {
     }
 
     fn finish_run(&self, project_id: &str) {
+        if self.draining.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(logs) = self.logs.get() {
             if let Err(error) = logs.finish_run(project_id) {
                 eprintln!("failed to finish log route for {project_id}: {error}");
+                self.finish_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get_or_insert_with(|| format!("日志路由关闭失败（{project_id}）：{error}"));
             }
         }
+    }
+
+    fn begin_shutdown(&self) {
+        let _operation = self
+            .operation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.draining.store(true, Ordering::Release);
+    }
+
+    async fn shutdown_readers(&self) -> AppResult<()> {
+        // The deadline belongs to the drain operation, not to an individual read.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let changed = self.reader_changed.notified();
+            if self.reader_count.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                break;
+            }
+        }
+        {
+            let _operation = self
+                .operation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.reader_stop.send_replace(true);
+        }
+        let readers = std::mem::take(
+            &mut *self
+                .reader_tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        let mut first_error = None;
+        for reader in readers {
+            if let Err(error) = reader.await {
+                first_error
+                    .get_or_insert_with(|| internal(format!("进程日志读取任务关闭失败：{error}")));
+            }
+        }
+        {
+            let _operation = self
+                .operation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+        if let Some(error) = self
+            .finish_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            first_error.get_or_insert_with(|| internal(error));
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -427,6 +528,7 @@ async fn read_process_pipe(
     project_id: &str,
     run_id: &str,
     bridge: &ProcessLogBridge,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     let stream_name = match stream {
         StreamKind::Stdout => "stdout",
@@ -434,7 +536,15 @@ async fn read_process_pipe(
     };
     let mut buffer = [0_u8; 8192];
     loop {
-        match tokio::io::AsyncReadExt::read(&mut pipe, &mut buffer).await {
+        if *stopped.borrow() {
+            break;
+        }
+        let result = tokio::select! {
+            biased;
+            _ = stopped.changed() => break,
+            result = tokio::io::AsyncReadExt::read(&mut pipe, &mut buffer) => result,
+        };
+        match result {
             Ok(0) => break,
             Ok(read) => bridge.ingest_bytes(project_id, run_id, stream, &buffer[..read]),
             Err(error) => {
@@ -627,6 +737,7 @@ pub struct AppState {
     store: Arc<ConfigStore>,
     process: ProcessManager,
     logs: Arc<LogManager>,
+    log_bridge: Arc<ProcessLogBridge>,
     build: BuildRunner,
     events: EventBus,
     event_loop: EventLoopMonitor,
@@ -693,6 +804,12 @@ impl AppState {
             logs: OnceLock::new(),
             operation: Mutex::new(()),
             runs: Mutex::new(HashMap::new()),
+            reader_stop: tokio::sync::watch::channel(false).0,
+            reader_tasks: Mutex::new(Vec::new()),
+            reader_count: AtomicUsize::new(0),
+            reader_changed: tokio::sync::Notify::new(),
+            finish_error: Mutex::new(None),
+            draining: AtomicBool::new(false),
         });
 
         let status_events = events.clone();
@@ -754,10 +871,8 @@ impl AppState {
                     eprintln!("failed to publish log chunk: {error}");
                 }
             })),
-            mark_running: Some(Arc::new(move |project_id| {
-                if let Some(run_id) = mark_process.current_run_id(project_id) {
-                    mark_process.mark_running_for_run(project_id, &run_id);
-                }
+            mark_running: Some(Arc::new(move |project_id, run_id| {
+                mark_process.mark_running_for_run(project_id, run_id);
             })),
             ..LogManagerOptions::new(paths.logs_dir.clone(), catalog.clone())
         }));
@@ -778,6 +893,7 @@ impl AppState {
             store,
             process,
             logs,
+            log_bridge: bridge,
             build,
             events,
             event_loop: EventLoopMonitor::default(),
@@ -953,10 +1069,26 @@ impl AppState {
     }
 
     pub async fn dispatch(&self, channel: &str, payload: Value) -> AppResult<Value> {
+        if self.log_bridge.draining.load(Ordering::Acquire)
+            && matches!(
+                channel,
+                "projects:start" | "projects:restart" | "projects:startAll" | "build:run"
+            )
+        {
+            return Err(internal("应用退出已开始，拒绝新的启动请求"));
+        }
         crate::commands::dispatch(self, channel, payload).await
     }
 
     pub async fn call_mcp_tool(&self, name: &str, args: Value) -> AppResult<Value> {
+        if self.log_bridge.draining.load(Ordering::Acquire)
+            && matches!(
+                name,
+                "start_project" | "restart_project" | "start_all_projects"
+            )
+        {
+            return Err(internal("应用退出已开始，拒绝新的启动请求"));
+        }
         crate::commands::call_mcp_tool(self, name, args).await
     }
 
@@ -967,15 +1099,7 @@ impl AppState {
     pub async fn shutdown(&self) -> AppResult<()> {
         let _guard = self.shutdown_gate.lock().await;
         let mut first_error: Option<AppError> = None;
-        if let Err(error) = self.logs.shutdown() {
-            first_error = Some(internal(format!("日志管理器关闭失败：{error}")));
-        }
-        if let Err(error) = self.event_loop.stop().await {
-            if first_error.is_none() {
-                first_error = Some(error);
-            }
-        }
-
+        self.log_bridge.begin_shutdown();
         let settings = self.store.settings_snapshot();
         let outcome = self.process.prepare_exit(settings.exit_policy).await;
         if let Some(error) = outcome.prepare_error {
@@ -997,6 +1121,21 @@ impl AppState {
                 ),
                 details: Some(serde_json::json!({"failed": outcome.failed})),
             });
+        }
+        if let Err(error) = self.event_loop.stop().await {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+        if let Err(error) = self.log_bridge.shutdown_readers().await {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+        if let Err(error) = self.logs.shutdown() {
+            if first_error.is_none() {
+                first_error = Some(internal(format!("日志管理器关闭失败：{error}")));
+            }
         }
         if let Err(error) = self.store.shutdown().await {
             if first_error.is_none() {

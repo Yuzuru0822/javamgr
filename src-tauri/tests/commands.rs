@@ -1383,6 +1383,356 @@ async fn shutdown_reports_kill_failure_and_still_closes_config_store() {
 }
 
 #[tokio::test]
+async fn shutdown_stop_all_drains_both_pipes_after_stop_callback() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("shutdown-tail.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project(
+        "p-shutdown-tail",
+        "Shutdown tail",
+        jar_path.to_str().unwrap(),
+    );
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("settings:set", json!({"exitPolicy":"stopAll"}))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-shutdown-tail"}))
+        .await
+        .unwrap();
+
+    let (stopped, after_stop) = oneshot::channel();
+    let stopped = Mutex::new(Some(stopped));
+    fixture.ops.set_kill_hook(Arc::new(move || {
+        if let Some(stopped) = stopped.lock().unwrap().take() {
+            let _ = stopped.send(());
+        }
+    }));
+    let output = spawner.clone();
+    let last_output = tokio::spawn(async move {
+        after_stop.await.unwrap();
+        tokio::task::yield_now().await;
+        output
+            .emit(0, true, "INFO 退出标准输出残行".as_bytes(), true)
+            .await;
+        output
+            .emit(0, false, "ERROR 退出错误输出残行".as_bytes(), true)
+            .await;
+        output.finish(0);
+    });
+    tokio::time::timeout(Duration::from_secs(4), fixture.state.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    last_output.await.unwrap();
+    let history = stdout_history(&fixture.state, "p-shutdown-tail").await;
+    assert!(
+        history.contains(&"INFO 退出标准输出残行".to_owned()),
+        "missing stdout tail: {history:?}"
+    );
+    assert!(
+        history.contains(&"ERROR 退出错误输出残行".to_owned()),
+        "missing stderr tail: {history:?}"
+    );
+    assert_eq!(history.len(), 2);
+}
+
+#[tokio::test]
+async fn shutdown_stop_all_bounds_descendant_pipes_and_closes_readers() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("shutdown-descendant.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project(
+        "p-shutdown-descendant",
+        "Descendant",
+        jar_path.to_str().unwrap(),
+    );
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("settings:set", json!({"exitPolicy":"stopAll"}))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-shutdown-descendant"}))
+        .await
+        .unwrap();
+    spawner.emit(0, true, b"INFO ready\n", false).await;
+    assert!(wait_for_history_line(&fixture.state, "p-shutdown-descendant", "INFO ready").await);
+    spawner
+        .emit(0, false, "ERROR 后代持管残行".as_bytes(), false)
+        .await;
+
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(4), fixture.state.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_800),
+        "open pipes were not given a drain window"
+    );
+    assert_eq!(fixture.ops.kills.load(Ordering::SeqCst), 1);
+    let history = stdout_history(&fixture.state, "p-shutdown-descendant").await;
+    assert!(
+        history.contains(&"ERROR 后代持管残行".to_owned()),
+        "missing descendant tail: {history:?}"
+    );
+    let mut writers = {
+        let mut runs = spawner.runs.lock().unwrap();
+        [
+            runs[0].stdout.take().unwrap(),
+            runs[0].stderr.take().unwrap(),
+        ]
+    };
+    for writer in &mut writers {
+        assert!(
+            writer.write_all(b"late").await.is_err(),
+            "local reader remained open after shutdown"
+        );
+    }
+    let registry: Vec<RunRecord> =
+        serde_json::from_slice(&tokio::fs::read(&fixture.paths.runs_file).await.unwrap()).unwrap();
+    assert!(registry.is_empty());
+    fixture.state.shutdown().await.unwrap();
+    assert_eq!(fixture.ops.kills.load(Ordering::SeqCst), 1);
+    spawner.finish(0);
+}
+
+#[tokio::test]
+async fn shutdown_keep_bounds_continuous_output_and_keeps_registry() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("shutdown-keep.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-shutdown-keep", "Keep", jar_path.to_str().unwrap());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-shutdown-keep"}))
+        .await
+        .unwrap();
+    spawner.emit(0, true, b"INFO ready\n", false).await;
+    assert!(wait_for_history_line(&fixture.state, "p-shutdown-keep", "INFO ready").await);
+    spawner
+        .emit(0, false, "ERROR 保留进程残行".as_bytes(), false)
+        .await;
+    let mut stdout = spawner.runs.lock().unwrap()[0].stdout.take().unwrap();
+    let producing = tokio::spawn(async move {
+        let mut written = 0;
+        loop {
+            if stdout
+                .write_all("INFO 持续输出\n".as_bytes())
+                .await
+                .is_err()
+            {
+                return written;
+            }
+            written += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(4), fixture.state.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    let produced = tokio::time::timeout(Duration::from_millis(200), producing)
+        .await
+        .expect("local reader was not stopped at the fixed deadline")
+        .unwrap();
+    assert!(produced > 1);
+    assert_eq!(fixture.ops.kills.load(Ordering::SeqCst), 0);
+    let history = stdout_history(&fixture.state, "p-shutdown-keep").await;
+    assert!(
+        history.contains(&"ERROR 保留进程残行".to_owned()),
+        "missing keep tail: {history:?}"
+    );
+    assert!(history.contains(&"INFO 持续输出".to_owned()));
+    let registry: Vec<RunRecord> =
+        serde_json::from_slice(&tokio::fs::read(&fixture.paths.runs_file).await.unwrap()).unwrap();
+    assert_eq!(registry.len(), 1);
+    assert_eq!(registry[0].project_id, "p-shutdown-keep");
+    assert_eq!(registry[0].pid, 4242);
+    let projects = fixture
+        .state
+        .dispatch("projects:list", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(projects[0]["status"], "RUNNING");
+    fixture.state.shutdown().await.unwrap();
+    assert_eq!(fixture.ops.kills.load(Ordering::SeqCst), 0);
+    spawner.finish(0);
+}
+
+#[tokio::test]
+async fn shutdown_rejects_new_starts_and_restarts_through_ipc_and_mcp() {
+    let seeded = project("p-exit-gate", "Exit gate", r"D:\apps\keep.jar");
+    let fixture = fixture(vec![seeded], true).await;
+    fixture.state.shutdown().await.unwrap();
+    for (channel, payload) in [
+        ("projects:start", json!({"id":"p-exit-gate"})),
+        ("projects:restart", json!({"id":"p-exit-gate"})),
+        ("projects:startAll", json!({})),
+        ("build:run", json!({"projectId":"p-exit-gate"})),
+    ] {
+        let error = fixture
+            .state
+            .dispatch(channel, payload)
+            .await
+            .expect_err("shutdown must reject new producers");
+        assert_eq!(error.code, IpcErrorCode::Internal);
+        assert!(
+            error.message.contains("退出"),
+            "unexpected rejection: {error:?}"
+        );
+    }
+    for (tool, args) in [
+        ("start_project", json!({"project":"p-exit-gate"})),
+        ("restart_project", json!({"project":"p-exit-gate"})),
+        ("start_all_projects", json!({})),
+    ] {
+        let error = fixture
+            .state
+            .call_mcp_tool(tool, args)
+            .await
+            .expect_err("shutdown must reject MCP producers");
+        assert_eq!(error.code, IpcErrorCode::Internal);
+        assert!(
+            error.message.contains("退出"),
+            "unexpected MCP rejection: {error:?}"
+        );
+    }
+    assert_eq!(
+        fixture.ops.kills.load(Ordering::SeqCst),
+        0,
+        "restart after keep killed the live Java process"
+    );
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_does_not_promote_new_run_from_old_unterminated_stdout() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("restart-residual.jar");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    let seeded = project("p-restart-residual", "Residual", jar_path.to_str().unwrap());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("settings:set", json!({"startupGraceSeconds":60}))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-restart-residual"}))
+        .await
+        .unwrap();
+    spawner.emit(0, true, &b"old-half".repeat(100), false).await;
+    let mut events = fixture.state.events().subscribe();
+    spawner.finish(0);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.channel == "proc:statusChanged"
+                && event.payload["projectId"] == "p-restart-residual"
+                && event.payload["status"] == "STOPPED"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("old stdout run did not publish STOPPED");
+    let restarted = fixture
+        .state
+        .dispatch("projects:restart", json!({"id":"p-restart-residual"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        restarted["status"], "STARTING",
+        "old run's first residual promoted the replacement"
+    );
+    spawner.emit(0, true, b"", true).await;
+    spawner.emit(0, false, b"", true).await;
+    spawner.emit(1, true, b"", true).await;
+    spawner.emit(1, false, b"", true).await;
+    spawner.finish(1);
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_file_tail_residual_does_not_reenter_bridge_lock() {
+    let assets = TempDir::new().unwrap();
+    let jar_path = assets.path().join("restart-file-residual.jar");
+    let log_path = assets.path().join("restart.log");
+    tokio::fs::write(&jar_path, b"fake jar").await.unwrap();
+    tokio::fs::write(&log_path, "旧文件未换行残行")
+        .await
+        .unwrap();
+    let mut seeded = project(
+        "p-restart-file-residual",
+        "File residual",
+        jar_path.to_str().unwrap(),
+    );
+    seeded.log_file_path = Some(log_path.to_string_lossy().into_owned());
+    let spawner = ManualSpawner::new();
+    let fixture = fixture_with_spawner(vec![seeded], spawner.clone()).await;
+    fixture
+        .state
+        .dispatch("settings:set", json!({"startupGraceSeconds":60}))
+        .await
+        .unwrap();
+    fixture
+        .state
+        .dispatch("projects:start", json!({"id":"p-restart-file-residual"}))
+        .await
+        .unwrap();
+    let mut events = fixture.state.events().subscribe();
+    spawner.finish(0);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.channel == "proc:statusChanged"
+                && event.payload["projectId"] == "p-restart-file-residual"
+                && event.payload["status"] == "STOPPED"
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("old file run did not publish STOPPED");
+    let state = Arc::clone(&fixture.state);
+    let runtime = tokio::runtime::Handle::current();
+    let (finished, result) = oneshot::channel();
+    let restarting = std::thread::spawn(move || {
+        let restarted = runtime
+            .block_on(state.dispatch("projects:restart", json!({"id":"p-restart-file-residual"})));
+        let _ = finished.send(restarted);
+    });
+    let restarted = tokio::time::timeout(Duration::from_secs(3), result)
+        .await
+        .expect("file residual reentered the bridge lock")
+        .unwrap()
+        .unwrap();
+    restarting.join().unwrap();
+    assert_eq!(restarted["status"], "STARTING");
+    for run in 0..2 {
+        spawner.emit(run, true, b"", true).await;
+        spawner.emit(run, false, b"", true).await;
+        spawner.finish(run);
+    }
+    fixture.state.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn route_switch_failure_reports_saved_project_in_error_details() {
     let root = TempDir::new().unwrap();
     let log_path = root.path().join("running.log");

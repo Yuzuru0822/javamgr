@@ -43,7 +43,7 @@ pub trait LogConfigProvider: Send + Sync + 'static {
 }
 
 pub type LogBroadcaster = Arc<dyn Fn(LogChunk) + Send + Sync + 'static>;
-pub type MarkRunning = Arc<dyn Fn(&str) + Send + Sync + 'static>;
+pub type MarkRunning = Arc<dyn Fn(&str, &str) + Send + Sync + 'static>;
 #[cfg(test)]
 type FlushProbe = Arc<dyn Fn() + Send + Sync + 'static>;
 
@@ -144,7 +144,7 @@ impl LogManagerInner {
         if lines.is_empty() {
             return;
         }
-        let mut should_mark = false;
+        let mut mark_run_id = None;
         let should_flush = {
             let mut states = self.states.lock().expect("log states poisoned");
             let Some(state) = states.get_mut(project_id) else {
@@ -152,7 +152,7 @@ impl LogManagerInner {
             };
             if !state.first_line_signaled && !initial {
                 state.first_line_signaled = true;
-                should_mark = true;
+                mark_run_id = Some(state.run_id.clone());
             }
             if state.batch.is_empty() {
                 state.batch_source = Some(source);
@@ -161,9 +161,9 @@ impl LogManagerInner {
             state.batch.extend(lines);
             state.batch.len() >= self.batch_flush_lines
         };
-        if should_mark {
+        if let Some(run_id) = mark_run_id {
             if let Some(mark_running) = &self.mark_running {
-                mark_running(project_id);
+                mark_running(project_id, &run_id);
             }
         }
         if should_flush {
