@@ -223,9 +223,15 @@ async fn fixture_jar(root: &Path, jdk: &Path) -> PathBuf {
 }
 
 async fn dispatch(state: &AppState, channel: &str, payload: Value) -> Value {
-    within(channel, state.dispatch(channel, payload))
-        .await
-        .unwrap_or_else(|error| panic!("{channel} failed: {error:?}"))
+    let report_progress = channel != "logs:readHistory";
+    if report_progress {
+        eprintln!("[live-smoke] dispatch {channel}: begin");
+    }
+    let result = within(channel, Box::pin(state.dispatch(channel, payload))).await;
+    if report_progress {
+        eprintln!("[live-smoke] dispatch {channel}: end");
+    }
+    result.unwrap_or_else(|error| panic!("{channel} failed: {error:?}"))
 }
 
 async fn mcp_rpc(client: &reqwest::Client, port: u16, request: Value) -> Value {
@@ -436,7 +442,9 @@ async fn verify_logs(
     pid: u32,
     run_id: &str,
 ) -> Vec<String> {
+    eprintln!("[live-smoke] verify_logs pid={pid} run={run_id}: begin history");
     let lines = history(state, id, pid).await;
+    eprintln!("[live-smoke] verify_logs pid={pid} run={run_id}: disk and search");
     let disk = std::fs::read_to_string(paths.logs_dir.join(id).join(format!("{run_id}.log")))
         .expect("UTF-8 run log on disk");
     for (stream, chinese) in [
@@ -463,6 +471,7 @@ async fn verify_logs(
             .iter()
             .all(|line| line["text"].as_str().unwrap().contains(&keyword)));
     }
+    eprintln!("[live-smoke] verify_logs pid={pid} run={run_id}: end");
     lines
 }
 
